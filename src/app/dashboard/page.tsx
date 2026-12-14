@@ -42,6 +42,7 @@ import {
   ResponsiveContainer
 } from "recharts";
 import { cn, formatCurrencyInput, parseCurrencyInput, getOrderIdentifier } from "@/lib/utils";
+import { openOrdersByTable } from "@/lib/openOrders";
 import { usePOSStore } from "@/lib/store";
 import { useShallow } from 'zustand/react/shallow';
 import { getBogotaDateString, getBogotaHour, getBogotaISOString, getBogotaCurrentDate, toBogotaDate } from '@/lib/dateUtils';
@@ -54,6 +55,7 @@ import {
   DialogTrigger,
   DialogFooter
 } from "@/components/ui/dialog";
+import { indexFinancialHistory } from "@/lib/financialHistory";
 import { useState, useEffect, useMemo } from "react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
@@ -70,6 +72,7 @@ import { es } from "date-fns/locale";
 
 export default function DashboardPage() {
   const { ordenes, mesas, isCajaCerrada, setCajaCerrada, user, fechaOperativa, setFechaOperativa, usuarios, productos, gastos, addGasto, deleteGasto } = usePOSStore(useShallow(state => ({ ordenes: state.ordenes, mesas: state.mesas, isCajaCerrada: state.isCajaCerrada, setCajaCerrada: state.setCajaCerrada, user: state.user, fechaOperativa: state.fechaOperativa, setFechaOperativa: state.setFechaOperativa, usuarios: state.usuarios, productos: state.productos, gastos: state.gastos, addGasto: state.addGasto, deleteGasto: state.deleteGasto })));
+  const openByTable = useMemo(() => openOrdersByTable(ordenes), [ordenes]);
   const { toast } = useToast();
   const [isCorteOpen, setIsCorteOpen] = useState(false);
   const [isAdminDayOpen, setIsAdminDayOpen] = useState(false);
@@ -90,7 +93,8 @@ export default function DashboardPage() {
   const [cierreFecha, setCierreFecha] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedWarningDate, setSelectedWarningDate] = useState<string>("");
-  const [expandedCloseIdx, setExpandedCloseIdx] = useState<number | null>(null);
+  const [expandedDate, setExpandedDate] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(30);
   const [dashboardPeriod, setDashboardPeriod] = useState<'DIA' | 'MES' | 'AÑO'>('DIA');
   // Dashboard KPIs always represent the real calendar date in Colombia,
   // independently of any historical operative date retained for cash closures.
@@ -139,11 +143,6 @@ export default function DashboardPage() {
   // day on mount: close dates and payment records are auditable business data.
   // Date corrections must be explicit and reviewed separately.
 
-  function getOrderLocalDateStr(createdAt: string | Date | undefined) {
-    if (!createdAt) return "";
-    return getBogotaDateString(new Date(createdAt));
-  };
-
   const getFechaAnterior = (dateStr: string) => {
     if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return "";
     const parts = dateStr.split('-');
@@ -185,15 +184,10 @@ export default function DashboardPage() {
     return 0;
   };
 
-  const getCostoAsociado = (order: any) => {
-    return (order.items || []).filter((item: any) => item.estado !== 'CANCELADO').reduce((sum: number, item: any) => {
-      const matchingProduct = productos.find(
-        (p: any) => p.nombre.toLowerCase().trim() === item.nombre.toLowerCase().trim()
-      );
-      const unitCost = matchingProduct ? (matchingProduct.costoProveedor || 0) : 0;
-      return sum + (unitCost * item.cantidad);
-    }, 0);
-  };
+  const mesasById = useMemo(() => new globalThis.Map(mesas.map(m => [m.id, m])), [mesas]);
+  const history = useMemo(() => indexFinancialHistory(ordenes, productos), [ordenes, productos]);
+  const getCostoAsociado = (order: (typeof ordenes)[number]) => history.orderCosts.get(order) || 0;
+  const closuresByDay = useMemo(() => new globalThis.Map(historialCierres.map(c => [c.fecha, c])), [historialCierres]);
 
   const activeCloseDate = cierreFecha || dashboardToday;
 
@@ -213,11 +207,7 @@ export default function DashboardPage() {
   };
 
   // Cálculos de ventas
-  const ventasCerradas = ordenes.filter(o => 
-    o.estado === 'CERRADA' && 
-    getOrderLocalDateStr(o.updatedAt || o.createdAt) === activeCloseDate
-  );
-  
+  const ventasCerradas = history.closed.get(activeCloseDate) ?? [];
   const totalVentasCerradas = ventasCerradas.reduce((acc, o) => 
     acc + o.items.filter(i => i.estado !== 'CANCELADO').reduce((sum, i) => sum + (i.precioUnitario * i.cantidad), 0), 0);
   
@@ -269,34 +259,18 @@ export default function DashboardPage() {
   }
 
   // 1. Días sin cerrar
-  const datesWithActivity = new Set<string>();
-  ordenes.forEach(o => {
-    const dateStr = getOrderLocalDateStr(o.updatedAt || o.createdAt);
-    if (dateStr < fechaOperativa) {
-      datesWithActivity.add(dateStr);
-    }
-  });
-  
-  const unclosedDates: string[] = [];
-  datesWithActivity.forEach(date => {
-    const hasCierre = historialCierres.some(c => c.fecha === date) || 
-                      (typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${date}`));
-    if (!hasCierre) {
-      unclosedDates.push(date);
-    }
-  });
-  unclosedDates.sort((a, b) => b.localeCompare(a));
+  const unclosedDates = useMemo(() => Array.from(history.activity.keys())
+    .filter(date => date < fechaOperativa && !closuresByDay.has(date) &&
+      !(typeof window !== 'undefined' && localStorage.getItem(`cierre_${date}`)))
+    .sort((a, b) => b.localeCompare(a)), [history, fechaOperativa, closuresByDay, isCajaCerrada]);
   const diasSinCerrar = unclosedDates.length;
-
-  const ordersToday = ordenes.filter(o => 
-    getOrderLocalDateStr(o.updatedAt || o.createdAt) === activeCloseDate
-  );
+  const ordersToday = history.activity.get(activeCloseDate) ?? [];
   const totalPedidosHoy = ordersToday.length;
   const pedidosCerradosHoy = ordersToday.filter(o => o.estado === 'CERRADA' || o.estado === 'ANULADA').length;
   const pedidosAbiertosHoy = ordenes.filter(o => o.estado === 'ABIERTA').length;
 
   const ordersMesasHoy = ordersToday.filter(o => {
-    const mesa = mesas.find(m => m.id === o.mesaId);
+    const mesa = mesasById.get(o.mesaId);
     return mesa && mesa.zona !== 'Para Llevar';
   });
   const totalMesasHoy = ordersMesasHoy.length;
@@ -309,29 +283,11 @@ export default function DashboardPage() {
   }, [unclosedDates, selectedWarningDate]);
 
   // 2. Ventas por día (para promedio e históricos)
-  const ventasPorDiaMap = new globalThis.Map<string, number>();
-  ordenes.filter(o => o.estado === 'CERRADA').forEach(o => {
-    const d = getOrderLocalDateStr(o.updatedAt || o.createdAt);
-    const totalOrden = o.items.filter(item => item.estado !== 'CANCELADO').reduce((sum, item) => sum + (item.precioUnitario * item.cantidad), 0);
-    ventasPorDiaMap.set(d, (ventasPorDiaMap.get(d) || 0) + totalOrden);
-  });
-
-  // Asegurar que el día operativo actual esté considerado
-  if (!ventasPorDiaMap.has(activeCloseDate)) {
-    ventasPorDiaMap.set(activeCloseDate, totalVentasCerradas);
-  }
-
-  const totalDias = ventasPorDiaMap.size || 1;
+  const ventasPorDiaMap = history.sales;
+  const costoProductosPorDiaMap = history.costs;
+  const totalDias = ventasPorDiaMap.size + Number(!ventasPorDiaMap.has(activeCloseDate));
   const sumaVentas = Array.from(ventasPorDiaMap.values()).reduce((sum, val) => sum + val, 0);
   const ingresoPromedio = sumaVentas / totalDias;
-
-  // 3. Costo por día (para margen promedio)
-  const costoProductosPorDiaMap = new globalThis.Map<string, number>();
-  ordenes.filter(o => o.estado === 'CERRADA').forEach(o => {
-    const d = getOrderLocalDateStr(o.updatedAt || o.createdAt);
-    const costoOrden = getCostoAsociado(o);
-    costoProductosPorDiaMap.set(d, (costoProductosPorDiaMap.get(d) || 0) + costoOrden);
-  });
 
   // 4. Margen promedio histórico
   let totalIngresosHistoricos = 0;
@@ -351,7 +307,7 @@ export default function DashboardPage() {
     if (d === activeCloseDate) {
       otrosCostosVal = isCajaCerrada ? reportOtrosCostos : otrosCostos;
     } else {
-      const closure = historialCierres.find(c => c.fecha === d);
+      const closure = closuresByDay.get(d);
       otrosCostosVal = parseOtrosCostos(closure);
     }
     
@@ -417,7 +373,7 @@ export default function DashboardPage() {
 
     let tableRows = "";
     ventasCerradas.forEach(o => {
-      const mesa = mesas.find(m => m.id === o.mesaId);
+      const mesa = mesasById.get(o.mesaId);
       const nameLabel = getOrderIdentifier({ mesaId: o.mesaId, consecutivo: o.consecutivo, id: o.id });
       
       const metodoLabel = o.metodoPago === 'TRANSFERENCIA' ? 'Nequi' : (o.metodoPago === 'TARJETA' ? 'Tarjeta' : 'Efectivo');
@@ -465,7 +421,7 @@ ${tableRows}${cleanNotas}`;
   const utilidadHoy = totalVentasCerradas - (costoInsumosHoy + totalGastosHoy);
   const margenHoy = totalVentasCerradas > 0 ? (utilidadHoy / totalVentasCerradas * 100) : 0;
 
-  const reportMarkdown = generarReporteMarkdown(
+  const reportMarkdown = () => generarReporteMarkdown(
     activeCloseDate,
     totalVentasCerradas,
     isCajaCerrada ? reportOtrosCostos : otrosCostos,
@@ -474,7 +430,7 @@ ${tableRows}${cleanNotas}`;
   );
 
   const handleCopiarReporte = () => {
-    navigator.clipboard.writeText(reportMarkdown);
+    navigator.clipboard.writeText(reportMarkdown());
     toast({
       title: "Reporte Copiado 📋",
       description: "El informe en formato Markdown ha sido copiado al portapapeles.",
@@ -793,21 +749,18 @@ ${tableRows}${cleanNotas}`;
   };
 
   // Table state can remain stale after cancellation; count persisted open orders.
-  const mesasOcupadas = mesas.filter(m => ordenes.some(o => o.mesaId === m.id && o.estado === 'ABIERTA')).length;
+  const mesasOcupadas = mesas.filter(m => openByTable.has(m.id)).length;
   const pedidosPendientes = ordenes
     .filter(o => o.estado === 'ABIERTA')
     .reduce((acc, o) => acc + o.items.filter(i => i.estado === 'PENDIENTE' || i.estado === 'EN PREPARACION').length, 0);
 
   const kpiVentasCerradas = useMemo(() => {
-    return ordenes.filter(o => {
-      if (o.estado !== 'CERRADA') return false;
-      const orderDate = getOrderLocalDateStr(o.updatedAt || o.createdAt);
-      if (dashboardPeriod === 'DIA') return orderDate === dashboardToday;
-      if (dashboardPeriod === 'MES') return orderDate.substring(0, 7) === dashboardToday.substring(0, 7);
-      if (dashboardPeriod === 'AÑO') return orderDate.substring(0, 4) === dashboardToday.substring(0, 4);
-      return false;
+    return Array.from(history.closed).flatMap(([orderDate, orders]) => {
+      const matches = dashboardPeriod === 'DIA' ? orderDate === dashboardToday
+        : orderDate.startsWith(dashboardToday.slice(0, dashboardPeriod === 'MES' ? 7 : 4));
+      return matches ? orders : [];
     });
-  }, [ordenes, dashboardToday, dashboardPeriod]);
+  }, [history, dashboardToday, dashboardPeriod]);
 
   const kpiTotalVentas = kpiVentasCerradas.reduce((acc, o) => 
     acc + o.items.filter(i => i.estado !== 'CANCELADO').reduce((sum, i) => sum + (i.precioUnitario * i.cantidad), 0), 0);
@@ -815,11 +768,7 @@ ${tableRows}${cleanNotas}`;
   const kpiTicketPromedio = kpiVentasCerradas.length > 0 ? Math.round(kpiTotalVentas / kpiVentasCerradas.length) : 0;
 
   const dynamicChartData = useMemo(() => {
-    const salesForDay = ordenes.filter(o => 
-      o.estado === 'CERRADA' && 
-      getOrderLocalDateStr(o.updatedAt || o.createdAt) === dashboardToday
-    );
-
+    const salesForDay = history.closed.get(dashboardToday) ?? [];
     const hourlySales = new globalThis.Map<number, number>();
     
     salesForDay.forEach(o => {
@@ -855,7 +804,7 @@ ${tableRows}${cleanNotas}`;
     }
 
     return chartDataResult;
-  }, [ordenes, dashboardToday]);
+  }, [history, dashboardToday]);
 
   const handleBarClick = (data: any) => {
     if (data && data.name && data.ventas > 0) {
@@ -870,14 +819,11 @@ ${tableRows}${cleanNotas}`;
     let targetHour = parseInt(timeStr.split(':')[0], 10);
     if (ampm === 'pm' && targetHour < 12) targetHour += 12;
     if (ampm === 'am' && targetHour === 12) targetHour = 0;
-    return ordenes.filter(o => {
-      if (o.estado !== 'CERRADA') return false;
-      const dateStr = getOrderLocalDateStr(o.updatedAt || o.createdAt);
-      if (dateStr !== dashboardToday) return false;
+    return (history.closed.get(dashboardToday) ?? []).filter(o => {
       const date = toBogotaDate(o.updatedAt || o.createdAt || new Date().toISOString());
       return getBogotaHour(date) === targetHour;
     });
-  }, [ordenes, selectedHour, dashboardToday]);
+  }, [history, selectedHour, dashboardToday]);
 
   const kpis = [
     { 
@@ -955,19 +901,11 @@ ${tableRows}${cleanNotas}`;
   const isCierreClosed = historialCierres.some(c => c.fecha === activeCloseDate) || 
                          (typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${activeCloseDate}`));
 
-  const ClosureAccordionItem = ({
-    c,
-    idx,
-    isExpanded,
-    onToggle
-  }: {
-    c: any;
-    idx: number;
-    isExpanded: boolean;
-    onToggle: () => void;
-  }) => {
+  const renderClosure = (c: any) => {
+    const isExpanded = expandedDate === c.fecha;
+    const onToggle = () => setExpandedDate(isExpanded ? null : c.fecha);
     const fechaAnterior = getFechaAnterior(c.fecha);
-    const closureAyerItem = historialCierres.find(x => x.fecha === fechaAnterior);
+    const closureAyerItem = closuresByDay.get(fechaAnterior);
     
     const totalIngresos = (c.esperadoEfectivo + c.esperadoTarjeta + c.esperadoTransferencia) / 1.10;
     const totalIngresosAyer = closureAyerItem ? (closureAyerItem.esperadoEfectivo + closureAyerItem.esperadoTarjeta + closureAyerItem.esperadoTransferencia) / 1.10 : 0;
@@ -979,27 +917,23 @@ ${tableRows}${cleanNotas}`;
     const pctColor = isSubeVal ? "text-green-500 font-bold flex items-center gap-1" : "text-red-500 font-bold flex items-center gap-1";
 
     const otrosCostosVal = parseOtrosCostos(c);
-    const ordersForDate = ordenes.filter(o => 
-      o.estado === 'CERRADA' && 
-      getOrderLocalDateStr(o.updatedAt || o.createdAt) === c.fecha
-    );
-    
+    const ordersForDate = history.closed.get(c.fecha) ?? [];
     const numPedidos = ordersForDate.length || 10;
     const ordersMesas = ordersForDate.filter(o => {
-      const m = mesas.find(x => x.id === o.mesaId);
+      const m = mesasById.get(o.mesaId);
       return m && m.zona !== 'Para Llevar';
     });
     const totalMesas = ordersMesas.length;
     const totalParaLlevar = ordersForDate.length - totalMesas;
 
-    const costoInsumos = ordersForDate.reduce((sum, o) => sum + getCostoAsociado(o), 0);
+    const costoInsumos = history.costs.get(c.fecha) || 0;
     const pagosVal = (costoInsumos || (totalIngresos * 0.35)) + otrosCostosVal;
     const utilidadVal = totalIngresos - pagosVal;
     
-    const gastosDelDia = gastos.filter(g => g.fecha === c.fecha);
+    const gastosDelDia = isExpanded ? gastos.filter(g => g.fecha === c.fecha) : [];
 
     return (
-      <div className="bg-card border border-border/80 rounded-2xl overflow-hidden transition-all shadow-sm hover:shadow-md mb-3">
+      <div key={c.fecha} className="bg-card border border-border/80 rounded-2xl overflow-hidden transition-all shadow-sm hover:shadow-md mb-3">
         <div 
           onClick={onToggle}
           className="p-5 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 cursor-pointer select-none"
@@ -1158,7 +1092,7 @@ ${tableRows}${cleanNotas}`;
                 <div className="max-h-[300px] overflow-y-auto pr-2 scrollbar-thin">
                   <div className="space-y-2">
                     {ordersForDate.map(o => {
-                       const m = mesas.find(x => x.id === o.mesaId);
+                       const m = mesasById.get(o.mesaId);
                        const identifier = getOrderIdentifier({ mesaId: o.mesaId, consecutivo: o.consecutivo, id: o.id });
                        const activeItems = o.items.filter(i => i.estado !== 'CANCELADO');
                        const subtotal = activeItems.reduce((sum, i) => sum + (i.precioUnitario * i.cantidad), 0);
@@ -2467,7 +2401,7 @@ ${tableRows}${cleanNotas}`;
                     type="text"
                     placeholder="Buscar por fecha..."
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => { setSearchQuery(e.target.value); setVisibleCount(30); }}
                     className="pl-9 h-9 text-xs rounded-xl bg-card border-border/80 text-foreground w-full"
                   />
                 </div>
@@ -2483,15 +2417,12 @@ ${tableRows}${cleanNotas}`;
               </div>
             ) : (
               <div className="space-y-3">
-                {filteredCierres.map((c, idx) => (
-                  <ClosureAccordionItem
-                    key={c.fecha}
-                    c={c}
-                    idx={idx}
-                    isExpanded={expandedCloseIdx === idx}
-                    onToggle={() => setExpandedCloseIdx(expandedCloseIdx === idx ? null : idx)}
-                  />
-                ))}
+                {filteredCierres.slice(0, visibleCount).map(renderClosure)}
+                {filteredCierres.length > visibleCount && (
+                  <Button variant="outline" onClick={() => setVisibleCount(n => n + 30)}>
+                    Mostrar más cierres ({filteredCierres.length - visibleCount} restantes)
+                  </Button>
+                )}
               </div>
             )}
           </div>

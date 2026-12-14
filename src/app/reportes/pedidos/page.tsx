@@ -69,9 +69,12 @@ export default function HistorialPedidosPage() {
 
   const filteredOrders = useMemo(() => {
     const search = searchTerm.toLowerCase();
+    if (!search) return closedOrders;
+    const names = new Map(usuarios.map(u => [u.id, u.nombre?.toLowerCase()]));
+    const tables = new Map(mesas.map(m => [m.id, m]));
     return closedOrders.filter(o => {
-      const mesero = usuarios.find(u => u.id === o.meseroId)?.nombre?.toLowerCase() || "";
-      const m = mesas.find(x => x.id === o.mesaId);
+      const mesero = names.get(o.meseroId) || "";
+      const m = tables.get(o.mesaId);
       const isParaLlevar = m?.zona === 'Para Llevar' || o.mesaId >= 101;
       const mesaStr = isParaLlevar ? `para llevar ${m?.numero || o.mesaId - 100}` : `mesa ${m?.numero || o.mesaId}`;
       const identifier = getOrderIdentifier({ mesaId: o.mesaId, consecutivo: o.consecutivo, id: o.id }).toLowerCase();

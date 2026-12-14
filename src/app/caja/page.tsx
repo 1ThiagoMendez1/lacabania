@@ -4,6 +4,7 @@
 import { OrderItemGroupTiming } from "@/components/OrderItemGroupTiming";
 import { groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
 import { formatBogotaDateTime } from "@/lib/dateUtils";
+import { openOrdersByTable } from "@/lib/openOrders";
 import { usePOSStore } from "@/lib/store";
 import { useShallow } from 'zustand/react/shallow';
 import { 
@@ -33,7 +34,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { cn, getOrderIdentifier, parseCurrencyInput, formatCurrencyInput } from "@/lib/utils";
 import { format } from "date-fns";
 import { es } from "date-fns/locale";
@@ -62,6 +63,7 @@ import {
 
 export default function CajaPage() {
   const { ordenes, mesas, closeOrden, isCajaCerrada, usuarios, updateOrden } = usePOSStore(useShallow(state => ({ ordenes: state.ordenes, mesas: state.mesas, closeOrden: state.closeOrden, isCajaCerrada: state.isCajaCerrada, usuarios: state.usuarios, updateOrden: state.updateOrden })));
+  const openByTable = useMemo(() => openOrdersByTable(ordenes), [ordenes]);
   const { toast } = useToast();
   const [selectedMesaId, setSelectedMesaId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -127,10 +129,10 @@ export default function CajaPage() {
   });
 
   // La orden ABIERTA, y no una bandera desactualizada de la mesa, determina si hay cuenta por cobrar.
-  const mesasConOrden = mesas.filter(m => ordenes.some(o => o.mesaId === m.id && o.estado === 'ABIERTA'));
+  const mesasConOrden = mesas.filter(m => openByTable.has(m.id));
   const [isClosing, setIsClosing] = useState(false);
 
-  const activeOrden = ordenes.find(o => String(o.mesaId) === String(selectedMesaId) && o.estado === 'ABIERTA');
+  const activeOrden = selectedMesaId === null ? undefined : openByTable.get(selectedMesaId);
 
   const subtotal = (activeOrden?.items || [])
     .filter(item => item.estado !== 'CANCELADO')
@@ -261,7 +263,7 @@ export default function CajaPage() {
               {(() => {
                 const filteredMesas = mesasConOrden.filter(mesa => {
                   if (!searchQuery) return true;
-                  const activeOrder = ordenes.find(o => String(o.mesaId) === String(mesa.id) && o.estado === 'ABIERTA');
+                  const activeOrder = openByTable.get(mesa.id);
                   const searchTerm = searchQuery.toLowerCase();
                   
                   const mesaIdStr = String(mesa.id);
@@ -283,7 +285,7 @@ export default function CajaPage() {
                 }
 
                 return filteredMesas.map((mesa) => {
-                  const activeOrder = ordenes.find(o => String(o.mesaId) === String(mesa.id) && o.estado === 'ABIERTA');
+                  const activeOrder = openByTable.get(mesa.id);
                   return (
                     <button
                       key={mesa.id}

@@ -4,6 +4,7 @@ import { CancelOrderItemDialog } from "@/components/CancelOrderItemDialog";
 import { OrderItemGroupTiming } from "@/components/OrderItemGroupTiming";
 import { groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
 import { formatBogotaDateTime } from "@/lib/dateUtils";
+import { openOrdersByTable } from "@/lib/openOrders";
 import { usePOSStore } from "@/lib/store";
 import { useShallow } from 'zustand/react/shallow';
 import { Badge } from "@/components/ui/badge";
@@ -28,7 +29,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -42,11 +43,12 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { useRouter } from "next/navigation";
 import { useToast } from "@/hooks/use-toast";
-import { Mesa, Orden, ItemOrden } from "@/lib/types";
+import { Mesa, ItemOrden } from "@/lib/types";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export default function MesasPage() {
   const { mesas, updateMesaEstado, updateMesa, addMesa, deleteMesa, user, ordenes, isCajaCerrada } = usePOSStore(useShallow(state => ({ mesas: state.mesas, updateMesaEstado: state.updateMesaEstado, updateMesa: state.updateMesa, addMesa: state.addMesa, deleteMesa: state.deleteMesa, user: state.user, ordenes: state.ordenes, isCajaCerrada: state.isCajaCerrada })));
+  const openByTable = useMemo(() => openOrdersByTable(ordenes), [ordenes]);
   const [selectedMesaId, setSelectedMesaId] = useState<number | null>(null);
   const [isAddMesaOpen, setIsAddMesaOpen] = useState(false);
   const [isEditMode, setIsEditMode] = useState(false);
@@ -395,7 +397,7 @@ export default function MesasPage() {
                     onToggleFueraServicio={toggleFueraServicio} 
                     onDeleteMesa={handleDeleteMesa}
                     getStatusColor={getStatusColor}
-                    ordenes={ordenes}
+                    activeOrder={openByTable.get(mesa.id)}
                   />
                 ))}
               </div>
@@ -414,7 +416,7 @@ export default function MesasPage() {
                     onToggleFueraServicio={toggleFueraServicio} 
                     onDeleteMesa={handleDeleteMesa}
                     getStatusColor={getStatusColor}
-                    ordenes={ordenes}
+                    activeOrder={openByTable.get(mesa.id)}
                   />
                 ))}
               </div>
@@ -453,7 +455,7 @@ export default function MesasPage() {
                 onToggleFueraServicio={toggleFueraServicio} 
                 onDeleteMesa={handleDeleteMesa}
                 getStatusColor={getStatusColor}
-                ordenes={ordenes}
+                activeOrder={openByTable.get(mesa.id)}
               />
             ))}
           </div>
@@ -507,11 +509,10 @@ export default function MesasPage() {
   );
 }
 
-function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFueraServicio, onDeleteMesa, getStatusColor, ordenes }: any) {
+function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFueraServicio, onDeleteMesa, getStatusColor, activeOrder }: any) {
     const { isCajaCerrada, updateOrden, usuarios, updateMesaEstado } = usePOSStore(useShallow(state => ({ isCajaCerrada: state.isCajaCerrada, updateOrden: state.updateOrden, usuarios: state.usuarios, updateMesaEstado: state.updateMesaEstado })));
     const router = useRouter();
     const { toast } = useToast();
-    const activeOrder = ordenes.find((o: Orden) => o.mesaId === mesa.id && o.estado === 'ABIERTA');
     const isMesaOwnedByOther = user?.rol === 'MESERO' && mesa.meseroId && mesa.meseroId !== user.id;
     const meseroEncontrado = mesa.meseroId ? usuarios.find((u: any) => u.id === mesa.meseroId) : null;
     const ownerMeseroNombre = meseroEncontrado?.nombre || "otro mesero";

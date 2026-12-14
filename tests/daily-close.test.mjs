@@ -75,3 +75,21 @@ test('database reload retains cancellation actor, reason, timestamp and quantity
   assert.equal(item.canceledBy, 'user');
   assert.equal(item.cancellationReason, 'Solo uno');
 });
+
+test('financial history groups by Bogotá payment day once and excludes canceled sales and costs', () => {
+  let calls = 0;
+  const { indexFinancialHistory } = load('financialHistory', {
+    './dateUtils': { getBogotaDateString(date) { calls++; return dates.getBogotaDateString(date); } }
+  });
+  const sale = order('2026-11-05', 'CERRADA', { updatedAt: '2026-11-07T04:59:00Z', propina: 3000 });
+  for (const item of sale.items) item.nombre = ' Café ';
+  const orders = [sale, order('2026-11-06', 'ANULADA'), order('2026-11-06', 'ABIERTA')];
+  const result = indexFinancialHistory(orders, [{ nombre: 'café', costoProveedor: 2500 }, { nombre: 'CAFÉ', costoProveedor: 1 }]);
+  assert.equal(result.activity.get('2026-11-06').length, 3);
+  assert.equal(result.closed.get('2026-11-06').length, 1);
+  assert.equal(result.sales.get('2026-11-06'), 30000);
+  assert.equal(result.costs.get('2026-11-06'), 2500);
+  assert.equal(result.orderCosts.get(sale), 2500);
+  assert.equal(result.sales.has('2026-11-05'), false);
+  assert.equal(calls, orders.length);
+});

@@ -25,7 +25,7 @@ import { formatBogotaDateTime, getBogotaDateString, getBogotaISOString, getBogot
 import { getPendingCloseDays, hasBlockingOpenOrder, isValidBusinessDate, orderBusinessDate } from "@/lib/dailyClose";
 import { supabase } from "@/lib/supabase";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useState, useEffect } from "react";
+import { Suspense, useState, useEffect, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
@@ -101,7 +101,7 @@ function CierreContent() {
   // Closing 'Hoy' must use today's Bogotá date, not stale localStorage state.
   const fechaCierreHoy = getBogotaDateString();
   const fechaCierre = selectedDate || fechaCierreHoy;
-  const pendingDays = getPendingCloseDays(ordenes, gastos, cierresDiarios, fechaCierreHoy);
+  const pendingDays = useMemo(() => getPendingCloseDays(ordenes, gastos, cierresDiarios, fechaCierreHoy), [ordenes, gastos, cierresDiarios, fechaCierreHoy]);
   const selectCloseDate = (date: string) => {
     setSelectedDate(date);
     setIsPreCierreOpen(false);
@@ -109,10 +109,10 @@ function CierreContent() {
   };
 
   // Cálculos de ventas
-  const ventasCerradas = ordenes.filter(o => 
+  const ventasCerradas = useMemo(() => ordenes.filter(o =>
     o.estado === 'CERRADA' && 
     orderBusinessDate(o) === fechaCierre
-  );
+  ), [ordenes, fechaCierre]);
   
   const totalVentasCerradas = ventasCerradas.reduce((acc, o) => 
     acc + o.items.filter(i => i.estado !== 'CANCELADO').reduce((sum, i) => sum + (i.precioUnitario * i.cantidad), 0), 0);
@@ -138,9 +138,9 @@ function CierreContent() {
 
   const granTotalRecaudado = totalVentasCerradas + totalPropinas;
 
-  const ordersToday = ordenes.filter(o => 
+  const ordersToday = useMemo(() => ordenes.filter(o =>
     orderBusinessDate(o) === fechaCierre || getOrderLocalDateStr(o.createdAt) === fechaCierre
-  );
+  ), [ordenes, fechaCierre]);
   const pedidosAbiertosHoy = ordenes.filter(o => hasBlockingOpenOrder([o], fechaCierre, fechaCierreHoy)).length;
   const totalPedidosHoy = ordersToday.length;
 

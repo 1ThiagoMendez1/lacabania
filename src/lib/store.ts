@@ -16,6 +16,9 @@ interface POSState {
   ordenes: Orden[];
   permisos: Record<Rol, string[]>;
   isInitialized: boolean;
+  initialError: boolean;
+  historyStatus: 'idle' | 'loading' | 'ready' | 'error';
+  loadHistory: () => Promise<void>;
   isCajaCerrada: boolean;
   cierresDiarios: string[];
   cierresLoaded: boolean;
@@ -74,24 +77,49 @@ interface POSState {
   deleteGasto: (id: string) => Promise<void>;
 }
 
+const mapOrden = (o: any): Orden => ({
+  id: o.id,
+  consecutivo: o.consecutivo,
+  mesaId: o.mesa_id,
+  meseroId: o.mesero_id,
+  estado: o.estado,
+  metodoPago: o.metodo_pago,
+  propina: Number(o.propina || 0),
+  facturaElectronicaId: o.factura_electronica_id,
+  clienteNombre: o.cliente_nombre,
+  rating: o.cliente_documento ? (o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).rating : parseInt(o.cliente_documento, 10)) : undefined,
+  ratingObservacion: o.cliente_documento && o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).obs : undefined,
+  createdAt: o.created_at,
+  updatedAt: o.updated_at,
+  items: (o.items || []).map(mapOrderItem)
+});
+
 // Fetch complete financial history without PostgREST's 1,000-row truncation.
 const ORDER_HISTORY_PAGE_SIZE = 400;
 const ORDER_REFRESH_RECENT_LIMIT = 120;
 async function loadEntireOrderHistory() {
-  const rows: any[] = [];
-  for (let offset = 0; ; offset += ORDER_HISTORY_PAGE_SIZE) {
-    const { data, error } = await supabase.from('ordenes')
-      .select('*, items:items_orden(*)')
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .range(offset, offset + ORDER_HISTORY_PAGE_SIZE - 1);
-    if (error) return { data: null, error };
-    rows.push(...(data || []));
-    if (!data || data.length < ORDER_HISTORY_PAGE_SIZE) break;
+  // Oldest first so new sales do not shift the offsets of later pages.
+  const page = (offset: number) => supabase.from('ordenes')
+    .select('*, items:items_orden(*)')
+    .order('created_at', { ascending: true })
+    .order('id', { ascending: true })
+    .range(offset, offset + ORDER_HISTORY_PAGE_SIZE - 1);
+
+  const rows: Orden[] = [];
+  for (let offset = 0; ; offset += 2 * ORDER_HISTORY_PAGE_SIZE) {
+    const pages = await Promise.all([page(offset), page(offset + ORDER_HISTORY_PAGE_SIZE)]);
+    for (const { data, error } of pages) {
+      if (error || !data) throw error || new Error('Historial incompleto');
+      rows.push(...data.map(mapOrden));
+      if (data.length < ORDER_HISTORY_PAGE_SIZE) return rows.reverse();
+    }
   }
-  return { data: rows, error: null };
 }
 
+let sessionVersion = 0;
+let initializing = false;
+let lastTableNumber = 0;
+let lastTakeoutNumber = 0;
 let realtimeSubscriptionCreated = false;
 let activeOrdersRefresh: Promise<void> | null = null;
 
@@ -122,6 +150,28 @@ export const usePOSStore = create<POSState>((set, get) => ({
   menuItems: [],
   ordenes: [],
   isInitialized: false,
+  initialError: false,
+  historyStatus: 'idle',
+  loadHistory: async () => {
+    if (!get().isInitialized || ['loading', 'ready'].includes(get().historyStatus)) return;
+    const version = sessionVersion;
+    const initial = new Map(get().ordenes.map(o => [o.id, o]));
+    set({ historyStatus: 'loading' });
+    try {
+      const orders = await loadEntireOrderHistory();
+      if (version !== sessionVersion) return;
+      const merged = new Map(orders.map(o => [o.id, o]));
+      // Preserve edits and payments received while the archive was loading.
+      for (const live of get().ordenes) {
+        if (initial.get(live.id) !== live || !merged.has(live.id)) merged.set(live.id, live);
+      }
+      set({ ordenes: [...merged.values()], historyStatus: 'ready' });
+    } catch (error) {
+      if (version !== sessionVersion) return;
+      console.error('Error al cargar historial:', error);
+      set({ historyStatus: 'error' });
+    }
+  },
   isCajaCerrada: false,
   cierresDiarios: [],
   cierresLoaded: false,
@@ -143,6 +193,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
   },
 
   refreshCierresDiarios: async () => {
+    const version = sessionVersion;
     try {
       const fechas: string[] = [];
       for (let offset = 0; ; offset += 500) {
@@ -152,218 +203,220 @@ export const usePOSStore = create<POSState>((set, get) => ({
         fechas.push(...(data || []).map(row => row.fecha));
         if (!data || data.length < 500) break;
       }
+      if (version !== sessionVersion) return;
       const today = getBogotaDateString();
-      set({ cierresDiarios: fechas, cierresLoaded: true, cierresError: null,
+      const previous = get().cierresDiarios;
+      const unchanged = fechas.length === previous.length && fechas.every((day, i) => day === previous[i]);
+      set({ cierresDiarios: unchanged ? previous : fechas, cierresLoaded: true, cierresError: null,
         isCajaCerrada: fechas.includes(today) });
     } catch (error) {
+      if (version !== sessionVersion) return;
       set({ cierresError: error instanceof Error ? error.message : 'No se pudieron consultar los cierres.' });
     }
   },
 
   fetchInitialData: async () => {
-    // Fetch from Supabase
-    const [usuariosRes, mesasRes, productosRes, menuRes, ordenesRes, permisosRes, configImpresorasRes, gastosRes] = await Promise.all([
-      supabase.from('usuarios').select('*'),
-      supabase.from('mesas').select('*'),
-      supabase.from('productos').select('*'),
-      supabase.from('menu_items').select('*'),
-      loadEntireOrderHistory(),
-      supabase.from('permisos').select('*'),
-      supabase.from('configuracion_impresoras').select('*').eq('id', 'default').maybeSingle(),
-      supabase.from('gastos').select('*').order('fecha', { ascending: false })
-    ]);
+    if (initializing || get().isInitialized) return;
+    initializing = true;
+    const version = sessionVersion;
+    set({ initialError: false });
+    try {
+      const [usuariosRes, mesasRes, productosRes, menuRes, ordenesRes, permisosRes, configImpresorasRes, gastosRes, tables, takeout] = await Promise.all([
+        supabase.from('usuarios').select('*'),
+        supabase.from('mesas').select('*'),
+        supabase.from('productos').select('*'),
+        supabase.from('menu_items').select('*'),
+        supabase.from('ordenes').select('*, items:items_orden(*)').eq('estado', 'ABIERTA'),
+        supabase.from('permisos').select('*'),
+        supabase.from('configuracion_impresoras').select('*').eq('id', 'default').maybeSingle(),
+        supabase.from('gastos').select('*').order('fecha', { ascending: false }),
+        supabase.from('ordenes').select('consecutivo').lt('mesa_id', 101).order('consecutivo', { ascending: false }).limit(1),
+        supabase.from('ordenes').select('consecutivo').gte('mesa_id', 101).order('consecutivo', { ascending: false }).limit(1)
+      ]);
+      if (version !== sessionVersion) return;
+      const error = ordenesRes.error || mesasRes.error || gastosRes.error || tables.error || takeout.error;
+      if (error) throw error;
+      lastTableNumber = tables.data?.[0]?.consecutivo || 0;
+      lastTakeoutNumber = takeout.data?.[0]?.consecutivo || 0;
 
-    if (usuariosRes.error) console.error("Error al cargar usuarios de Supabase:", usuariosRes.error);
-    if (mesasRes.error) console.error("Error al cargar mesas de Supabase:", mesasRes.error);
-    if (productosRes.error) console.error("Error al cargar productos de Supabase:", productosRes.error);
-    if (menuRes.error) console.error("Error al cargar menú de Supabase:", menuRes.error);
-    if (ordenesRes.error) console.error("Error al cargar órdenes de Supabase:", ordenesRes.error);
-    if (permisosRes.error) console.error("Error al cargar permisos de Supabase:", permisosRes.error);
-    if (configImpresorasRes.error) console.error("Error al cargar configuracion de impresoras de Supabase:", configImpresorasRes.error);
-    if (gastosRes.error) console.error("Error al cargar gastos de Supabase:", gastosRes.error);
+      if (usuariosRes.error) console.error("Error al cargar usuarios de Supabase:", usuariosRes.error);
+      if (productosRes.error) console.error("Error al cargar productos de Supabase:", productosRes.error);
+      if (menuRes.error) console.error("Error al cargar menú de Supabase:", menuRes.error);
+      if (permisosRes.error) console.error("Error al cargar permisos de Supabase:", permisosRes.error);
+      if (configImpresorasRes.error) console.error("Error al cargar configuracion de impresoras de Supabase:", configImpresorasRes.error);
 
-    const permisosParsed: Record<string, string[]> = {
-      ADMINISTRADOR: ["Dashboard", "Mesas", "Asado", "Parrilla", "Cocina", "Bar", "Caja", "Menú Carta", "Inventario", "Personal", "Reportes & AI", "Impresoras", "Historial Meseros", "Historial Pedidos"],
-      MESERO: ["Mesas", "Asado", "Parrilla", "Cocina", "Bar"],
-      CAJERO: ["Dashboard", "Mesas", "Caja"],
-    };
-    if (permisosRes.data) {
-      permisosRes.data.forEach(p => {
-        permisosParsed[p.rol] = p.labels;
+      const permisosParsed: Record<string, string[]> = {
+        ADMINISTRADOR: ["Dashboard", "Mesas", "Asado", "Parrilla", "Cocina", "Bar", "Caja", "Menú Carta", "Inventario", "Personal", "Reportes & AI", "Impresoras", "Historial Meseros", "Historial Pedidos"],
+        MESERO: ["Mesas", "Asado", "Parrilla", "Cocina", "Bar"],
+        CAJERO: ["Dashboard", "Mesas", "Caja"],
+      };
+      if (permisosRes.data) {
+        permisosRes.data.forEach(p => {
+          permisosParsed[p.rol] = p.labels;
+        });
+      }
+      // Compatibilidad retroactiva de permisos
+      if (!permisosParsed.CAJERO.includes("Cierre Diario")) permisosParsed.CAJERO.push("Cierre Diario");
+      if (!permisosParsed.CAJERO.includes("Mesas")) permisosParsed.CAJERO.push("Mesas");
+      if (!permisosParsed.CAJERO.includes("Caja")) permisosParsed.CAJERO.push("Caja");
+
+      // Inyectar "Entregas" si falta
+      if (permisosParsed.ADMINISTRADOR && !permisosParsed.ADMINISTRADOR.includes("Entregas")) permisosParsed.ADMINISTRADOR.push("Entregas");
+      if (permisosParsed.MESERO && !permisosParsed.MESERO.includes("Entregas")) permisosParsed.MESERO.push("Entregas");
+
+      // Inyectar "Historial Pedidos" si falta
+      if (permisosParsed.ADMINISTRADOR && !permisosParsed.ADMINISTRADOR.includes("Historial Pedidos")) permisosParsed.ADMINISTRADOR.push("Historial Pedidos");
+
+      permisosParsed.CAJERO = permisosParsed.CAJERO.filter(p => p !== "Dashboard");
+
+      const productosMapped = (productosRes.data || []).map((p: any) => ({
+        id: p.id,
+        sku: p.sku,
+        nombre: p.nombre,
+        descripcion: p.descripcion,
+        precio: p.precio,
+        categoria: p.categoria,
+        estacion: p.estacion,
+        imagen: p.imagen,
+        stock: p.stock,
+        stockMinimo: p.stock_minimo,
+        unidadMedida: p.unidad_medida,
+        costoProveedor: p.costo_proveedor,
+        fechaVencimiento: p.fecha_vencimiento,
+        ubicacion: p.ubicacion
+      }));
+
+      const menuMapped = (menuRes.data || []).map((m: any) => {
+        let stock: number | undefined;
+        let cleanedDescripcion = m.descripcion || "";
+        const stockMatch = cleanedDescripcion.match(/^\[STOCK:(\d+)\]\s*/);
+        if (stockMatch) {
+          stock = parseInt(stockMatch[1], 10);
+          cleanedDescripcion = cleanedDescripcion.replace(/^\[STOCK:\d+\]\s*/, "");
+        }
+        return {
+          id: m.id,
+          nombre: m.nombre,
+          descripcion: cleanedDescripcion,
+          precio: m.precio,
+          categoria: m.categoria,
+          estacion: m.estacion,
+          imagen: m.imagen,
+          disponible: m.disponible,
+          stock
+        };
       });
-    }
-    // Compatibilidad retroactiva de permisos
-    if (!permisosParsed.CAJERO.includes("Cierre Diario")) permisosParsed.CAJERO.push("Cierre Diario");
-    if (!permisosParsed.CAJERO.includes("Mesas")) permisosParsed.CAJERO.push("Mesas");
-    if (!permisosParsed.CAJERO.includes("Caja")) permisosParsed.CAJERO.push("Caja");
-    
-    // Inyectar "Entregas" si falta
-    if (permisosParsed.ADMINISTRADOR && !permisosParsed.ADMINISTRADOR.includes("Entregas")) permisosParsed.ADMINISTRADOR.push("Entregas");
-    if (permisosParsed.MESERO && !permisosParsed.MESERO.includes("Entregas")) permisosParsed.MESERO.push("Entregas");
-    
-    // Inyectar "Historial Pedidos" si falta
-    if (permisosParsed.ADMINISTRADOR && !permisosParsed.ADMINISTRADOR.includes("Historial Pedidos")) permisosParsed.ADMINISTRADOR.push("Historial Pedidos");
 
-    permisosParsed.CAJERO = permisosParsed.CAJERO.filter(p => p !== "Dashboard");
+      const usuariosMapped = (usuariosRes.data || []).map((u: any) => {
+        let rawPhone = u.telefono || "";
+        let phone = rawPhone;
+        let sueldo: number | undefined;
+        if (rawPhone.includes("|")) {
+          const parts = rawPhone.split("|");
+          phone = parts[0];
+          sueldo = parts[1] ? Number(parts[1]) : undefined;
+        }
+        return {
+          id: u.id,
+          nombre: u.nombre,
+          cedula: u.cedula,
+          rol: u.rol,
+          pin: u.pin,
+          telefono: phone || undefined,
+          sueldo: sueldo,
+          estado: u.estado,
+          fechaIngreso: u.fecha_ingreso,
+          fotoDocumento: u.foto_documento,
+        };
+      });
 
-    const productosMapped = (productosRes.data || []).map((p: any) => ({
-      id: p.id,
-      sku: p.sku,
-      nombre: p.nombre,
-      descripcion: p.descripcion,
-      precio: p.precio,
-      categoria: p.categoria,
-      estacion: p.estacion,
-      imagen: p.imagen,
-      stock: p.stock,
-      stockMinimo: p.stock_minimo,
-      unidadMedida: p.unidad_medida,
-      costoProveedor: p.costo_proveedor,
-      fechaVencimiento: p.fecha_vencimiento,
-      ubicacion: p.ubicacion
-    }));
+      const ordenesMapped = (ordenesRes.data || []).map(mapOrden);
 
-    const menuMapped = (menuRes.data || []).map((m: any) => {
-      let stock: number | undefined;
-      let cleanedDescripcion = m.descripcion || "";
-      const stockMatch = cleanedDescripcion.match(/^\[STOCK:(\d+)\]\s*/);
-      if (stockMatch) {
-        stock = parseInt(stockMatch[1], 10);
-        cleanedDescripcion = cleanedDescripcion.replace(/^\[STOCK:\d+\]\s*/, "");
-      }
-      return {
+      const mesasMapped = (mesasRes.data || []).map((m: any) => ({
         id: m.id,
-        nombre: m.nombre,
-        descripcion: cleanedDescripcion,
-        precio: m.precio,
-        categoria: m.categoria,
-        estacion: m.estacion,
-        imagen: m.imagen,
-        disponible: m.disponible,
-        stock
-      };
-    });
+        numero: m.numero,
+        zona: m.zona,
+        capacidad: m.capacidad,
+        estado: m.estado,
+        meseroId: m.mesero_id || undefined,
+        ordenActivaId: m.orden_activa_id || undefined,
+        tiempoAbierta: m.tiempo_abierta || undefined,
+      }));
 
-    const usuariosMapped = (usuariosRes.data || []).map((u: any) => {
-      let rawPhone = u.telefono || "";
-      let phone = rawPhone;
-      let sueldo: number | undefined;
-      if (rawPhone.includes("|")) {
-        const parts = rawPhone.split("|");
-        phone = parts[0];
-        sueldo = parts[1] ? Number(parts[1]) : undefined;
-      }
-      return {
-        id: u.id,
-        nombre: u.nombre,
-        cedula: u.cedula,
-        rol: u.rol,
-        pin: u.pin,
-        telefono: phone || undefined,
-        sueldo: sueldo,
-        estado: u.estado,
-        fechaIngreso: u.fecha_ingreso,
-        fotoDocumento: u.foto_documento,
-      };
-    });
-
-    const mapOrden = (o: any): Orden => ({
-      id: o.id,
-      consecutivo: o.consecutivo,
-      mesaId: o.mesa_id,
-      meseroId: o.mesero_id,
-      estado: o.estado,
-      metodoPago: o.metodo_pago,
-      propina: Number(o.propina || 0),
-      facturaElectronicaId: o.factura_electronica_id,
-      clienteNombre: o.cliente_nombre,
-      rating: o.cliente_documento ? (o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).rating : parseInt(o.cliente_documento, 10)) : undefined,
-      ratingObservacion: o.cliente_documento && o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).obs : undefined,
-      createdAt: o.created_at,
-      updatedAt: o.updated_at,
-      items: (o.items || []).map(mapOrderItem)
-    });
-
-    const ordenesMapped = (ordenesRes.data || []).map(mapOrden);
-
-    const mesasMapped = (mesasRes.data || []).map((m: any) => ({
-      id: m.id,
-      numero: m.numero,
-      zona: m.zona,
-      capacidad: m.capacidad,
-      estado: m.estado,
-      meseroId: m.mesero_id || undefined,
-      ordenActivaId: m.orden_activa_id || undefined,
-      tiempoAbierta: m.tiempo_abierta || undefined,
-    }));
-
-    const todayInBogota = getBogotaDateString();
-    let activeFecha = todayInBogota;
-    if (typeof window !== 'undefined') {
-      const savedFecha = localStorage.getItem('fecha_operativa');
-      // A stale date from localStorage must not pin today's sales to a past day.
-      // Never switch operational dates while an open order may depend on one.
-      // A future date may be intentional when a day was closed early.
-      const hasOpenOrders = ordenesMapped.some(o => o.estado === 'ABIERTA');
-      if (savedFecha && /^\d{4}-\d{2}-\d{2}$/.test(savedFecha)) {
-        activeFecha = savedFecha < todayInBogota && !hasOpenOrders
-          ? todayInBogota
-          : savedFecha;
-      }
-      if (activeFecha !== savedFecha) {
-        localStorage.setItem('fecha_operativa', activeFecha);
-      }
-    }
-    const isClosed = typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${activeFecha}`);
-
-    let savedMappings: Record<string, string> = {};
-    let ipServidor = 'localhost';
-    let savedAvailablePrinters: string[] = [];
-    if (configImpresorasRes.data) {
-      ipServidor = configImpresorasRes.data.ip_servidor || 'localhost';
-      savedMappings = configImpresorasRes.data.mappings || {};
-      savedAvailablePrinters = configImpresorasRes.data.available_printers || [];
-    } else {
+      const todayInBogota = getBogotaDateString();
+      let activeFecha = todayInBogota;
       if (typeof window !== 'undefined') {
-        const raw = localStorage.getItem('printer_mappings');
-        if (raw) {
-          try {
-            savedMappings = JSON.parse(raw);
-          } catch (e) {
-            console.error("Error parsing printer mappings:", e);
+        const savedFecha = localStorage.getItem('fecha_operativa');
+        // A stale date from localStorage must not pin today's sales to a past day.
+        // Never switch operational dates while an open order may depend on one.
+        // A future date may be intentional when a day was closed early.
+        const hasOpenOrders = ordenesMapped.some(o => o.estado === 'ABIERTA');
+        if (savedFecha && /^\d{4}-\d{2}-\d{2}$/.test(savedFecha)) {
+          activeFecha = savedFecha < todayInBogota && !hasOpenOrders
+            ? todayInBogota
+            : savedFecha;
+        }
+        if (activeFecha !== savedFecha) {
+          localStorage.setItem('fecha_operativa', activeFecha);
+        }
+      }
+      const isClosed = typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${activeFecha}`);
+
+      let savedMappings: Record<string, string> = {};
+      let ipServidor = 'localhost';
+      let savedAvailablePrinters: string[] = [];
+      if (configImpresorasRes.data) {
+        ipServidor = configImpresorasRes.data.ip_servidor || 'localhost';
+        savedMappings = configImpresorasRes.data.mappings || {};
+        savedAvailablePrinters = configImpresorasRes.data.available_printers || [];
+      } else {
+        if (typeof window !== 'undefined') {
+          const raw = localStorage.getItem('printer_mappings');
+          if (raw) {
+            try {
+              savedMappings = JSON.parse(raw);
+            } catch (e) {
+              console.error("Error parsing printer mappings:", e);
+            }
+          }
+          const savedIp = localStorage.getItem('ip_servidor_impresion');
+          if (savedIp) {
+            ipServidor = savedIp;
           }
         }
-        const savedIp = localStorage.getItem('ip_servidor_impresion');
-        if (savedIp) {
-          ipServidor = savedIp;
-        }
       }
-    }
 
-    set({
-      usuarios: usuariosMapped,
-      mesas: mesasMapped,
-      productos: productosMapped,
-      menuItems: menuMapped,
-      ordenes: ordenesMapped,
-      permisos: permisosParsed as Record<Rol, string[]>,
-      isInitialized: true,
-      fechaOperativa: activeFecha,
-      isCajaCerrada: isClosed,
-      printerMappings: savedMappings,
-      ipServidorImpresion: ipServidor,
-      availablePrinters: savedAvailablePrinters,
-      isQzConnected: savedAvailablePrinters.length > 0,
-      gastos: gastosRes.data || []
-    });
-    
-    await get().refreshCierresDiarios();
-    get().setupRealtime();
-    get().checkQzConnection().catch(e => console.warn("Print service check skipped:", e));
+      set({
+        usuarios: usuariosMapped,
+        mesas: mesasMapped,
+        productos: productosMapped,
+        menuItems: menuMapped,
+        ordenes: ordenesMapped,
+        permisos: permisosParsed as Record<Rol, string[]>,
+        isInitialized: true,
+        fechaOperativa: activeFecha,
+        isCajaCerrada: isClosed,
+        printerMappings: savedMappings,
+        ipServidorImpresion: ipServidor,
+        availablePrinters: savedAvailablePrinters,
+        isQzConnected: savedAvailablePrinters.length > 0,
+        gastos: gastosRes.data || []
+      });
+
+      void get().refreshCierresDiarios();
+      get().setupRealtime();
+      if (configImpresorasRes.error) void get().checkQzConnection();
+    } catch (error) {
+      if (version === sessionVersion) set({ initialError: true });
+      console.error('Error al iniciar POS:', error);
+    } finally {
+      if (version === sessionVersion) initializing = false;
+    }
   },
 
   refreshOrdenesYMesas: () => {
     if (activeOrdersRefresh) return activeOrdersRefresh;
+    const version = sessionVersion;
     activeOrdersRefresh = (async () => {
     const [mesasRes, ordenesRes] = await Promise.all([
       supabase.from('mesas').select('*'),
@@ -380,27 +433,11 @@ export const usePOSStore = create<POSState>((set, get) => ({
       })
     ]);
 
+    if (version !== sessionVersion) return;
     if (mesasRes.error) console.error("Error al refrescar mesas:", mesasRes.error);
     if (ordenesRes.error) console.error("Error al refrescar órdenes:", ordenesRes.error);
 
     if (mesasRes.data && ordenesRes.data) {
-      const mapOrden = (o: any): Orden => ({
-        id: o.id,
-        consecutivo: o.consecutivo,
-        mesaId: o.mesa_id,
-        meseroId: o.mesero_id,
-        estado: o.estado,
-        metodoPago: o.metodo_pago,
-        propina: Number(o.propina || 0),
-        facturaElectronicaId: o.factura_electronica_id,
-        clienteNombre: o.cliente_nombre,
-        rating: o.cliente_documento ? (o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).rating : parseInt(o.cliente_documento, 10)) : undefined,
-        ratingObservacion: o.cliente_documento && o.cliente_documento.startsWith('{') ? JSON.parse(o.cliente_documento).obs : undefined,
-        createdAt: o.created_at,
-        updatedAt: o.updated_at,
-        items: (o.items || []).map(mapOrderItem)
-      });
-
       const ordenesMapped = ordenesRes.data.map(mapOrden);
       
       const mesasMapped = mesasRes.data.map((m: any) => ({
@@ -608,6 +645,9 @@ export const usePOSStore = create<POSState>((set, get) => ({
     return null;
   },
   logout: () => {
+    sessionVersion++;
+    initializing = false;
+    realtimeSubscriptionCreated = false;
     supabase.removeAllChannels();
     if (typeof window !== 'undefined') {
       sessionStorage.removeItem('user_session');
@@ -616,6 +656,11 @@ export const usePOSStore = create<POSState>((set, get) => ({
     set({ 
       user: null, 
       isInitialized: false,
+      historyStatus: 'idle',
+      initialError: false,
+      cierresLoaded: false,
+      cierresError: null,
+      cierresDiarios: [],
       ordenes: [],
       mesas: [],
       productos: [],
@@ -764,7 +809,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
   addOrden: async (orden) => {
     const isParaLlevar = orden.mesaId >= 101;
     const sameTypeOrders = get().ordenes.filter(o => isParaLlevar ? o.mesaId >= 101 : o.mesaId < 101);
-    const lastConsecutivo = sameTypeOrders.reduce((max, o) => (o.consecutivo && o.consecutivo > max ? o.consecutivo : max), 0);
+    const lastConsecutivo = sameTypeOrders.reduce((max, o) => (o.consecutivo && o.consecutivo > max ? o.consecutivo : max), isParaLlevar ? lastTakeoutNumber : lastTableNumber);
     const optimisticConsecutivo = lastConsecutivo + 1;
     const ordenWithConsecutivo = { 
       consecutivo: optimisticConsecutivo,

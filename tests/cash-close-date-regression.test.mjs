@@ -13,7 +13,7 @@ test('pre-close and dashboard both calculate the real Bogotá day rather than st
   assert.match(dashboard, /const activeDate = cierreFecha \|\| dashboardToday/);
   assert.match(dashboard, /const kpiVentasCerradas = useMemo/);
   assert.match(dashboard, /orderDate === dashboardToday/);
-  assert.match(dashboard, /o\.estado === 'CERRADA'[\s\S]{0,100}getOrderLocalDateStr\(o\.updatedAt \|\| o\.createdAt\) === activeCloseDate/);
+  assert.match(dashboard, /const ventasCerradas = history\.closed\.get\(activeCloseDate\)/);
   assert.match(dashboard, /Fecha del cierre: \{activeCloseDate\}/);
   assert.doesNotMatch(dashboard, /const activeCloseDate = cierreFecha \|\| fechaOperativa/);
 });

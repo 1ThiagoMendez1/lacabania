@@ -9,7 +9,7 @@ const source = (path) => readFileSync(join(root, path), 'utf8');
 
 test('cash desk lists a table whenever it has an open order, regardless of stale table status', () => {
   const caja = source('src/app/caja/page.tsx');
-  assert.match(caja, /const mesasConOrden = mesas\.filter\(m => ordenes\.some\(o => o\.mesaId === m\.id && o\.estado === 'ABIERTA'\)\)/);
+  assert.match(caja, /const mesasConOrden = mesas\.filter\(m => openByTable\.has\(m\.id\)\)/);
 });
 test('cash desk awaits closing and does not confirm or print on failure', () => {
   const caja = source('src/app/caja/page.tsx');
@@ -27,7 +27,7 @@ test('financial reports exclude canceled line items from totals and costs', () =
   const dashboard = source('src/app/dashboard/page.tsx');
   assert.doesNotMatch(dashboard, /o\.items\.reduce\(/);
   assert.match(dashboard, /filter\(i => i\.estado !== 'CANCELADO'\)/);
-  assert.match(dashboard, /filter\(\(item: any\) => item\.estado !== 'CANCELADO'\)/);
+  assert.match(source('src/lib/financialHistory.ts'), /if \(item\.estado === 'CANCELADO'\) continue/);
 });
 test('release-table displays failure instead of silently claiming cancellation persisted', () => {
   const mesas = source('src/app/mesas/page.tsx');

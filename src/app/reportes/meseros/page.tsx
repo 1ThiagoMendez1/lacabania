@@ -57,7 +57,7 @@ export default function HistorialMeserosPage() {
   };
 
   // Solo incluimos a los meseros para los reportes de desempeño
-  const meseros = usuarios.filter(u => u.rol === 'MESERO');
+  const meseros = useMemo(() => usuarios.filter(u => u.rol === 'MESERO'), [usuarios]);
   
   const closedOrders = useMemo(() => {
     return ordenes.filter(o => o.estado === 'CERRADA').sort((a, b) => 
@@ -95,8 +95,13 @@ export default function HistorialMeserosPage() {
   }, [closedOrders, filterPeriod, fechaOperativa]);
 
   const performanceStats = useMemo(() => {
+    const byWaiter = new Map<string, typeof filteredClosedOrders>();
+    for (const order of filteredClosedOrders) {
+      if (!byWaiter.has(order.meseroId)) byWaiter.set(order.meseroId, []);
+      byWaiter.get(order.meseroId)!.push(order);
+    }
     return meseros.map(m => {
-      const orders = filteredClosedOrders.filter(o => o.meseroId === m.id);
+      const orders = byWaiter.get(m.id) ?? [];
       const totalSales = orders.reduce((acc, o) => 
         acc + o.items.reduce((sum, i) => sum + (i.precioUnitario * i.cantidad), 0), 0
       );

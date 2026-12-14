@@ -32,9 +32,10 @@ export function getPendingCloseDays(orders: Orden[], expenses: Gasto[], closedDa
     // both dates. Revenue belongs only to the payment date, so it is never doubled.
     const creation = new Date(order.createdAt);
     const creationDate = Number.isNaN(creation.getTime()) ? '' : getBogotaDateString(creation);
-    const createdDay = creationDate !== orderBusinessDate(order) ? dayFor(creationDate) : undefined;
+    const businessDate = orderBusinessDate(order);
+    const createdDay = creationDate !== businessDate ? dayFor(creationDate) : undefined;
     if (createdDay) createdDay.pedidos++;
-    const day = dayFor(orderBusinessDate(order));
+    const day = dayFor(businessDate);
     if (!day) continue;
     day.pedidos++;
     if (order.estado === 'ABIERTA') day.abiertos++;
