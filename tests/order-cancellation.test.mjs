@@ -188,3 +188,45 @@ test('migration recovers recorded legacy cancellation times and leaves unknown t
   assert.equal(knownRow.canceled_by, actor);
   assert.equal((await db.query('SELECT canceled_at FROM items_orden WHERE id=$1', [unknown.item])).rows[0].canceled_at, null);
 });
+
+test('production guards block stale terminals, preserve delivered items and allow a real payment', async () => {
+  const guards = readFileSync(new URL('../supabase/migrations/20261215041500_proteger_comandas.sql', import.meta.url), 'utf8');
+  await db.exec(guards);
+  await db.exec(guards);
+  const f = await fixture();
+  const table = (await db.query('SELECT mesa_id FROM ordenes WHERE id=$1', [f.order])).rows[0].mesa_id;
+  await assert.rejects(db.query("UPDATE mesas SET estado='LIBRE' WHERE id=$1", [table]), /pedido abierto/);
+  await assert.rejects(db.query("UPDATE mesas SET estado='FUERA SERVICIO' WHERE id=$1", [table]), /pedido abierto/);
+  await assert.rejects(db.query("UPDATE ordenes SET estado='ANULADA' WHERE id=$1", [f.order]), /cobro/);
+  await assert.rejects(db.query("UPDATE ordenes SET estado='CERRADA' WHERE id=$1", [f.order]), /cobro/);
+  await assert.rejects(db.query('INSERT INTO ordenes(mesa_id,mesero_id) VALUES ($1,$2)', [table, actor]), /orden abierta/);
+  await db.query("UPDATE items_orden SET estado='ENTREGADO' WHERE id=$1", [f.item]);
+  await assert.rejects(cancel(f, 1), /entregado/);
+  await assert.rejects(cancelGroup(f, [{ id: f.item, cantidad: 3 }]), /entregado/);
+  await assert.rejects(db.query('DELETE FROM items_orden WHERE id=$1', [f.item]), /borrar/);
+  await assert.rejects(db.query('DELETE FROM ordenes WHERE id=$1', [f.order]), /borrar/);
+  assert.equal(await description(f.source), '[STOCK:10] Original');
+  await db.query("UPDATE ordenes SET estado='CERRADA', metodo_pago='EFECTIVO' WHERE id=$1", [f.order]);
+  await db.query("UPDATE mesas SET estado='LIBRE' WHERE id=$1", [table]);
+  await assert.rejects(db.query("INSERT INTO items_orden(orden_id,menu_item_id,nombre,cantidad,precio_unitario,estacion) VALUES($1,$2,'Pollo',1,100,'ASADO')", [f.order, f.target]), /no está abierto/);
+  const other = await fixture();
+  await cancel(other, 1);
+  await assert.rejects(cancel(other, 2), /reemplazo/);
+  assert.equal(await description(other.source), '[STOCK:11] Original');
+  await cancel(other, 2, { replacement: other.target });
+  assert.equal(await description(other.target), '[STOCK:3] Reemplazo');
+});
+
+test('atomic submission rolls back both the new account and the table flag if a line fails', async () => {
+  const f = await fixture();
+  const mesa = (await db.query("INSERT INTO mesas(id,numero,zona,capacidad) SELECT max(id)+1,max(numero)+1,'Primer Piso',4 FROM mesas RETURNING id")).rows[0].id;
+  const id = randomUUID();
+  const line = { id: randomUUID(), menu_item_id: f.source, nombre: 'Churrasco', cantidad: 2, precio_unitario: 30000, estacion: 'PARRILLA' };
+  const submit = lines => db.query('SELECT public.pos_crear_comanda($1,$2,$3,now(),$4)', [id, mesa, actor, JSON.stringify(lines)]);
+  await assert.rejects(submit([line, { ...line, id: randomUUID(), cantidad: 0 }]), /cantidad/);
+  assert.equal((await db.query('SELECT id FROM ordenes WHERE id=$1', [id])).rows.length, 0);
+  assert.equal((await db.query('SELECT estado FROM mesas WHERE id=$1', [mesa])).rows[0].estado, 'LIBRE');
+  await submit([line]);
+  assert.equal((await db.query('SELECT cantidad FROM items_orden WHERE orden_id=$1', [id])).rows[0].cantidad, 2);
+  assert.equal((await db.query('SELECT estado FROM mesas WHERE id=$1', [mesa])).rows[0].estado, 'EN PEDIDO');
+});

@@ -29,9 +29,10 @@ test('financial reports exclude canceled line items from totals and costs', () =
   assert.match(dashboard, /filter\(i => i\.estado !== 'CANCELADO'\)/);
   assert.match(source('src/lib/financialHistory.ts'), /if \(item\.estado === 'CANCELADO'\) continue/);
 });
-test('release-table displays failure instead of silently claiming cancellation persisted', () => {
+test('release button only appears on empty tables and cannot annul a stale account', () => {
   const mesas = source('src/app/mesas/page.tsx');
-  assert.match(mesas, /No se confirmó la cancelación/);
-  assert.match(mesas, /items\.some\(\(item: ItemOrden\) => item\.estado !== 'CANCELADO'\)/);
-  assert.match(mesas, /await updateOrden\(activeOrder\.id, \{ estado: 'ANULADA' \}\)/);
+  assert.match(mesas, /!activeOrder && !isMesaOwnedByOther/);
+  assert.match(mesas, /isLiberarDialogOpen && !activeOrder/);
+  assert.match(mesas, /No se liberó la mesa/);
+  assert.doesNotMatch(mesas, /ANULADA/);
 });

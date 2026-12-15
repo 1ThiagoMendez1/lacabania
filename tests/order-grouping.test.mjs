@@ -35,3 +35,10 @@ test('quantity validation excludes canceled units and accepts a partial source l
   assert.equal(allocateCancellation(items, 2)[0].cantidad, 2);
   for (const quantity of [0, -1, 1.5, 4, NaN]) assert.throws(() => allocateCancellation(items, quantity));
 });
+
+test('a mixed plate group cannot cancel already delivered units', () => {
+  const mixed = [unit('1', { estado: 'ENTREGADO', cantidad: 2 }), unit('2')];
+  assert.throws(() => allocateCancellation(mixed, 2));
+  assert.equal(allocateCancellation(mixed, 1)[0].id, '2');
+  assert.throws(() => allocateCancellation([mixed[0]], 1));
+});

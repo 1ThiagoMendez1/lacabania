@@ -188,6 +188,7 @@ export default function CajaPage() {
     });
 
     if (isClosing) return;
+    if (!window.confirm(`¿Confirmas el cobro de $${total.toLocaleString('es-CO')} por ${metodoPago} para ${mesaLabel}? Al cobrar se cierra el pedido y se libera la mesa.`)) return;
     setIsClosing(true);
     try {
       await closeOrden(activeOrden.id, selectedMesaId, metodoPago, propinaAplicada);
@@ -555,7 +556,7 @@ export default function CajaPage() {
                           
                           <Button 
                             className="w-full h-16 text-sm lg:text-base font-bold rounded-2xl shadow-lg hover:glow-orange transition-all uppercase tracking-widest bg-primary hover:bg-primary/90 text-primary-foreground" 
-                            disabled={!metodoPago || isCajaCerrada || ratingPendiente} 
+                            disabled={isClosing || !metodoPago || isCajaCerrada || ratingPendiente || !activeOrden.items.some(i => i.estado !== 'CANCELADO')}
                             onClick={handleCerrarCuenta}
                           >
                             {isCajaCerrada ? "CAJA CERRADA" : (ratingPendiente ? "PENDIENTE CALIFICAR" : (metodoPago ? (tipoFactura === 'ELECTRONICA' ? 'EMITIR FACTURA DIAN' : `CONFIRMAR PAGO EN ${metodoPago}`) : 'SELECCIONA MÉTODO DE PAGO'))}

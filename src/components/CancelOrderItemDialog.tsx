@@ -14,7 +14,7 @@ import { Label } from '@/components/ui/label';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { OrderItemGroupTiming } from './OrderItemGroupTiming';
-import { allocateCancellation, groupOrderItems, type OrderItemGroup } from '@/lib/orderItems';
+import { canCancelItem, allocateCancellation, groupOrderItems, type OrderItemGroup } from '@/lib/orderItems';
 
 /** Mounted afresh for each item so quantity, reason and request ID never leak between orders. */
 export function CancelOrderItemDialog({ order, item, mesaNumero, onClose }: {
@@ -32,7 +32,13 @@ export function CancelOrderItemDialog({ order, item, mesaNumero, onClose }: {
   const submitting = useRef(false);
   const requestId = useRef(uuidv4());
   const { toast } = useToast();
-  const valid = Number.isInteger(quantity) && quantity >= 1 && quantity <= item.cantidad;
+  const ids = new Set(group.items.map(i => i.id));
+  const current = order.items.filter(i => ids.has(i.id) && canCancelItem(i));
+  const available = current.reduce((sum, i) => sum + i.cantidad, 0);
+  const total = order.items.reduce((sum, i) => sum + (i.estado === 'CANCELADO' ? 0 : i.cantidad), 0);
+  const needsReplacement = quantity >= total && replacementId === 'none';
+  const valid = order.estado === 'ABIERTA' && Number.isInteger(quantity) && quantity >= 1 &&
+    quantity <= available && !needsReplacement;
 
   async function confirm() {
     if (submitting.current || !valid || !user) return;
@@ -40,14 +46,14 @@ export function CancelOrderItemDialog({ order, item, mesaNumero, onClose }: {
     setPending(true);
     setError('');
     try {
-      const result = await cancelarItemsOrden(order.id, allocateCancellation(group.items, quantity), reason, user.id,
+      const result = await cancelarItemsOrden(order.id, allocateCancellation(current, quantity), reason, user.id,
         requestId.current, replacementId === 'none' ? undefined : replacementId);
       onClose();
       const canceledQuantity = result.canceledItems.reduce((sum, canceled) => sum + canceled.cantidad, 0);
       toast({ title: 'Cancelación guardada', description: `${canceledQuantity} unidad(es) de ${item.nombre}. Quedan ${item.cantidad - canceledQuantity} del producto original.` });
       try {
         await printModificacionTicket(mesaNumero, user.nombre, result.canceledItems,
-          result.replacementItems, reason || 'Cancelación por unidades');
+          result.replacementItems, reason || 'Cancelación por unidades', order.mesaId);
       } catch (printError) {
         toast({ variant: 'destructive', title: 'Cancelación guardada; impresión pendiente',
           description: printError instanceof Error ? printError.message : 'No se pudo imprimir la modificación.' });
@@ -70,19 +76,22 @@ export function CancelOrderItemDialog({ order, item, mesaNumero, onClose }: {
         <div className="rounded-xl border border-border p-3">
           <p className="font-bold">{item.cantidad} × {item.nombre}</p>
           <OrderItemGroupTiming group={group} />
+          <p className="text-sm">Unidades que se pueden cancelar: {available}. Las entregadas quedan protegidas.</p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="cancel-quantity">Unidades a cancelar</Label>
           <div className="flex items-center gap-3">
             <Button type="button" variant="outline" size="icon" aria-label="Cancelar una unidad menos" disabled={pending || quantity <= 1} onClick={() => setQuantity(value => value - 1)}><Minus className="h-4 w-4" /></Button>
-            <Input id="cancel-quantity" type="number" inputMode="numeric" min={1} max={item.cantidad} step={1}
+            <Input id="cancel-quantity" type="number" inputMode="numeric" min={1} max={available} step={1}
               value={Number.isNaN(quantity) ? '' : quantity} disabled={pending} className="text-center w-24"
               onChange={event => setQuantity(event.target.value === '' ? NaN : Number(event.target.value))} />
-            <Button type="button" variant="outline" size="icon" aria-label="Cancelar una unidad más" disabled={pending || quantity >= item.cantidad} onClick={() => setQuantity(value => value + 1)}><Plus className="h-4 w-4" /></Button>
+            <Button type="button" variant="outline" size="icon" aria-label="Cancelar una unidad más" disabled={pending || quantity >= available} onClick={() => setQuantity(value => value + 1)}><Plus className="h-4 w-4" /></Button>
           </div>
-          <p className="text-sm text-muted-foreground" aria-live="polite">{valid
+          <p className="text-sm text-muted-foreground" aria-live="polite">{!available ? 'Este plato ya fue entregado o cancelado.'
+            : needsReplacement ? 'Para retirar el último plato, selecciona un reemplazo.'
+            : valid
             ? `Se cancelan ${quantity}. Quedan ${item.cantidad - quantity} en el pedido original.`
-            : `Ingresa un número entero entre 1 y ${item.cantidad}.`}</p>
+            : `Ingresa un número entero entre 1 y ${available}.`}</p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="cancel-reason">Motivo (opcional)</Label>

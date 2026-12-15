@@ -173,7 +173,8 @@ export default function EntregasPage() {
                               )}
                               
                               <button
-                                onClick={() => updateItemEstado(item.orderId, item.id, 'ENTREGADO')}
+                                onClick={() => updateItemEstado(item.orderId, item.id, 'ENTREGADO').catch(error =>
+                          toast({ variant: 'destructive', title: 'Entrega sin confirmar', description: error.message }))}
                                 className={cn(
                                   "w-full h-11 sm:h-12 rounded-xl font-black text-xs sm:text-sm uppercase tracking-widest transition-all shadow-sm active:scale-95 flex items-center justify-center gap-2",
                                   isReady ? "bg-green-600 hover:bg-green-500 text-white shadow-green-900/50 glow-gold" : "bg-primary/20 text-primary hover:bg-primary/30 border border-primary/20"

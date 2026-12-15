@@ -43,10 +43,9 @@ test('database bootstrap cannot drop existing business tables or types', () => {
   assert.match(sql, /CREATE\s+TYPE\s+public\.order_status/i);
 });
 
-test('order cancellation uses the database enum', () => {
+test('table management cannot annul or close an order', () => {
   const source = readFileSync(join(root, 'src/app/mesas/page.tsx'), 'utf8');
-  assert.match(source, /updateOrden\(activeOrder\.id,\s*\{\s*estado:\s*'ANULADA'/);
-  assert.doesNotMatch(source, /estado:\s*'CANCELADA'/);
+  assert.doesNotMatch(source, /updateOrden|ANULADA|closeOrden/);
 });
 
 test('Bogotá business day remains stable across UTC midnight', () => {

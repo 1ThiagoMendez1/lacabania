@@ -13,6 +13,13 @@ Base: rama `v1.1.3`.
 - La misma ventana se usa en Mesas, Pedidos y Entregas. Se impiden envíos repetidos mientras se guarda; un error conserva la ventana y permite reintentar.
 - El historial incluye pedidos pagados y anulados. Los pedidos anulados no se presentan como ventas ni permiten imprimir un recibo de pago.
 
+## Protección de mesas y comandas
+
+- Liberar mesa solo está disponible sin orden abierta. Un pedido abierto prevalece sobre el indicador de mesa libre. La entrega retira el plato de la cola de trabajo y mantiene la cuenta en Caja.
+- Solo se pueden cancelar unidades sin entregar. Para retirar la última se exige un reemplazo. Caja pide confirmar el importe y comprueba los platos antes del cobro.
+- Si falla el envío, verifica el pedido antes de cambiar el carrito. Al reintentar el mismo carrito se reutilizan sus identificadores. Si solo falla la impresión, el pedido ya está guardado.
+- Después de actualizar los terminales, ejecutar completo [el SQL de protección](../supabase/migrations/20261215041500_proteger_comandas.sql) en Supabase Studio. La web funciona sin esta migración, pero los bloqueos entre sesiones concurrentes y clientes antiguos requieren los disparadores. Si ya existen comandas vacías o duplicadas, revisarlas individualmente antes de intervenir. Esta actualización no elimina ni reconstruye pedidos previos.
+
 ## Cierres
 
 Los cierres son opcionales. El historial solo muestra cierres registrados. Un día sin cierre conserva sus pedidos y gastos sin generar avisos. La fecha operativa sigue el calendario de Bogotá, incluso con pedidos abiertos. Cada venta se contabiliza en la fecha del pago.
@@ -32,7 +39,7 @@ Los cierres se consultan con paginación y se actualizan cada minuto mientras la
 
 La migración instala campos de auditoría, el RPC `cancelar_item_orden` y un trigger que registra la hora del servidor al anular un pedido completo. El RPC es `SECURITY INVOKER`, conserva los permisos existentes de las tablas y no desactiva RLS. Mantiene compatibilidad con el acceso por PIN existente; este cambio no reemplaza ese mecanismo de autenticación.
 
-El RPC adicional `cancelar_items_orden` permite cancelar unidades de varias adiciones iguales en una transacción. Conserva sus registros originales, vincula las auditorías a una misma solicitud y evita cancelaciones adicionales al reintentar. Se eligen primero las unidades pendientes o en preparación; las entregadas quedan al final.
+El RPC adicional `cancelar_items_orden` permite cancelar unidades de varias adiciones iguales en una transacción. Conserva sus registros originales, vincula las auditorías a una misma solicitud y evita cancelaciones adicionales al reintentar. Se eligen primero las unidades pendientes o en preparación; las entregadas quedan excluidas.
 
 El frontend detecta si falta el RPC y explica que debe instalarse la actualización de base de datos. La migración debe aplicarse antes del despliegue para evitar interrumpir las cancelaciones.
 

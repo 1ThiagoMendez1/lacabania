@@ -3,7 +3,7 @@
 
 import { CancelOrderItemDialog } from "@/components/CancelOrderItemDialog";
 import { OrderItemGroupTiming } from "@/components/OrderItemGroupTiming";
-import { groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
+import { canCancelItem, groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
 import { formatBogotaDateTime } from "@/lib/dateUtils";
 import { usePOSStore } from "@/lib/store";
 import { useShallow } from 'zustand/react/shallow';
@@ -36,7 +36,7 @@ import {
   Lock
 } from "lucide-react";
 import { getBogotaISOString } from "@/lib/dateUtils";
-import { useState, useMemo, useEffect } from "react";
+import { useRef, useState, useMemo, useEffect } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { cn, uuidv4 } from "@/lib/utils";
@@ -88,7 +88,7 @@ type CartItem = {
 export default function OrderPage() {
   const { mesaId } = useParams();
   const router = useRouter();
-  const { menuItems, mesas, ordenes, addOrden, updateMesaEstado, updateItemEstado, user, isCajaCerrada, fechaOperativa, usuarios, updateOrden } = usePOSStore(useShallow(state => ({ menuItems: state.menuItems, mesas: state.mesas, ordenes: state.ordenes, addOrden: state.addOrden, updateMesaEstado: state.updateMesaEstado, updateItemEstado: state.updateItemEstado, user: state.user, isCajaCerrada: state.isCajaCerrada, fechaOperativa: state.fechaOperativa, usuarios: state.usuarios, updateOrden: state.updateOrden })));
+  const { menuItems, mesas, ordenes, saveComanda, user, isCajaCerrada, fechaOperativa, usuarios, updateOrden } = usePOSStore(useShallow(state => ({ menuItems: state.menuItems, mesas: state.mesas, ordenes: state.ordenes, saveComanda: state.saveComanda, user: state.user, isCajaCerrada: state.isCajaCerrada, fechaOperativa: state.fechaOperativa, usuarios: state.usuarios, updateOrden: state.updateOrden })));
   const { toast } = useToast();
   
   const mesa = mesas.find(m => m.id === Number(mesaId));
@@ -107,6 +107,9 @@ export default function OrderPage() {
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("TODOS");
   const [cart, setCart] = useState<CartItem[]>([]);
+  const sending = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const attempt = useRef<{ cart: CartItem[]; mesaId: number; id: string; nueva: boolean; items: ItemOrden[] } | null>(null);
   const [showConfirmDialog, setShowConfirmDialog] = useState(false);
   const [payImmediately, setPayImmediately] = useState(false);
   
@@ -211,7 +214,8 @@ export default function OrderPage() {
     setTempNote("");
   };
 
-  const handleSendOrder = () => {
+  const handleSendOrder = async () => {
+    if (sending.current || !user) return;
     if (isCajaCerrada) {
       toast({
         variant: "destructive",
@@ -225,7 +229,9 @@ export default function OrderPage() {
     // Asignar el timestamp operacional actual en Bogotá
     const operationalTimestamp = getBogotaISOString();
     
-    const newItems: ItemOrden[] = cart.map(item => ({
+    const previous = attempt.current;
+    const retry = previous?.cart === cart && previous.mesaId === mesa.id ? previous : null;
+    const newItems: ItemOrden[] = retry?.items ?? cart.map(item => ({
       id: uuidv4(),
       menuItemId: item.menuItem.id,
       nombre: item.menuItem.nombre,
@@ -237,33 +243,39 @@ export default function OrderPage() {
       createdAt: operationalTimestamp
     }));
     
-    if (activeOrder) {
-      usePOSStore.getState().addItemsToOrden(activeOrder.id, newItems);
-    } else {
-      // Usar UUID real para que Supabase no rechace el insert
-      const orderId = uuidv4();
-      
-      addOrden({ 
-        id: orderId, 
-        mesaId: Number(mesaId), 
-        meseroId: user?.id || '00000000-0000-0000-0000-000000000000', 
-        items: newItems, 
-        estado: 'ABIERTA', 
-        createdAt: operationalTimestamp, 
-        updatedAt: operationalTimestamp 
-      });
-      updateMesaEstado(Number(mesaId), 'EN PEDIDO', user?.id);
+    if (retry && activeOrder && activeOrder.id !== retry.id) {
+      toast({ variant: 'destructive', title: 'El pedido de la mesa cambió',
+        description: 'Comprueba el pedido actual antes de volver a enviar el carrito.' });
+      return;
     }
-    
-    // Intentar imprimir comandas en segundo plano
-    const printPromise = activeOrder 
-      ? printModificacionTicket(mesa.numero, user?.nombre || 'Mesero', [], newItems, "Nuevos items agregados")
-      : printKitchenTickets(mesa.numero, user?.nombre || 'Mesero', newItems);
+    const request = retry ?? { cart, mesaId: mesa.id, id: activeOrder?.id ?? uuidv4(), nueva: !activeOrder, items: newItems };
+    attempt.current = request;
+    sending.current = true;
+    setSaving(true);
+    try {
+      await saveComanda({
+        id: request.id, mesaId: mesa.id, meseroId: activeOrder?.meseroId ?? user.id,
+        items: newItems, estado: 'ABIERTA', createdAt: operationalTimestamp, updatedAt: operationalTimestamp
+      }, request.nueva);
+    } catch (error) {
+      toast({ variant: 'destructive', title: 'No se imprimió la comanda',
+        description: (error instanceof Error ? error.message : 'No se confirmó el pedido.') +
+          ' El carrito se conserva. Comprueba la mesa antes de reintentar.' });
+      setShowConfirmDialog(false);
+      return;
+    } finally {
+      sending.current = false;
+      setSaving(false);
+    }
+    attempt.current = null;
+    const printPromise = !request.nueva
+      ? printModificacionTicket(mesa.numero, user?.nombre || 'Mesero', [], newItems, "Nuevos items agregados", mesa.id)
+      : printKitchenTickets(mesa.numero, user?.nombre || 'Mesero', newItems, mesa.id);
 
     printPromise
       .then(() => {
         toast({
-          title: "Comandas impresas",
+          title: "Comanda enviada a impresión",
           description: "Tickets de comanda enviados a las estaciones correspondientes.",
         });
       })
@@ -271,7 +283,7 @@ export default function OrderPage() {
         console.error("Error al imprimir comandas:", err);
         toast({
           variant: "destructive",
-          title: "Error de Impresión",
+          title: "Pedido guardado. Falló la impresión",
           description: err.message || "No se pudieron imprimir algunos tickets de comanda. Verifica la conexión con QZ Tray.",
         });
       });
@@ -286,7 +298,7 @@ export default function OrderPage() {
 
     toast({ 
       title: "¡Pedido en marcha!", 
-      description: "La cocina ya recibió la orden. 🤠" 
+      description: "Pedido confirmado en la mesa."
     });
     
     setTimeout(() => {
@@ -452,7 +464,7 @@ export default function OrderPage() {
               <p className={cn("text-sm font-bold", item.estado === 'CANCELADO' && 'line-through text-muted-foreground')}>{item.cantidad} × {item.nombre}</p>
               <OrderItemGroupTiming group={item} users={usuarios} />
             </div>
-            {item.estado !== 'CANCELADO' && !isMesaOwnedByOther && !isCajaCerrada && <Button size="sm" variant="outline" aria-label={`Cancelar unidades de ${item.nombre}`} onClick={() => setCancelItemDialog(item)}><Ban className="h-4 w-4 mr-1" /> Cancelar</Button>}
+            {item.items.some(canCancelItem) && !isMesaOwnedByOther && !isCajaCerrada && <Button size="sm" variant="outline" aria-label={`Cancelar unidades de ${item.nombre}`} onClick={() => setCancelItemDialog(item)}><Ban className="h-4 w-4 mr-1" /> Cancelar</Button>}
           </div>)}
         </div>
       </section>}
@@ -551,7 +563,7 @@ export default function OrderPage() {
           </Card>
       </div>
 
-      <AlertDialog open={showConfirmDialog} onOpenChange={setShowConfirmDialog}>
+      <AlertDialog open={showConfirmDialog} onOpenChange={open => { if (!sending.current) setShowConfirmDialog(open); }}>
         <AlertDialogContent className="max-w-[90vw] md:max-w-md bg-card border-border paper-texture rounded-[2rem]">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-xl md:text-2xl font-headline flex items-center gap-2">
@@ -583,12 +595,12 @@ export default function OrderPage() {
           </div>
 
           <AlertDialogFooter className="gap-2 sm:gap-3">
-            <AlertDialogCancel className="rounded-xl h-12">Corregir</AlertDialogCancel>
+            <AlertDialogCancel disabled={saving} className="rounded-xl h-12">Corregir</AlertDialogCancel>
             <AlertDialogAction 
-              onClick={handleSendOrder}
+              disabled={saving} onClick={event => { event.preventDefault(); void handleSendOrder(); }}
               className="rounded-xl bg-primary hover:glow-orange font-bold px-8 h-12"
             >
-              {payImmediately ? 'COBRAR 🤠' : 'MARCHAR 🤠'}
+              {saving ? 'Guardando…' : payImmediately ? 'COBRAR 🤠' : 'MARCHAR 🤠'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

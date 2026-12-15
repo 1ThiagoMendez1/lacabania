@@ -33,7 +33,8 @@ test('fast refresh only queries open and recently updated orders', () => {
   const refresh = store.split('refreshOrdenesYMesas: () => {')[1]?.split('refreshMenuItems: async')[0] || '';
   assert.match(refresh, /\.eq\('estado', 'ABIERTA'\)/);
   assert.match(refresh, /\.limit\(ORDER_REFRESH_RECENT_LIMIT\)/);
-  assert.match(refresh, /o\.estado !== 'ABIERTA' \|\| incoming\.has\(o\.id\)/);
+  assert.match(refresh, /!returned\.has\(o\.id\)/);
+  assert.match(refresh, /!latest\) return o/);
   assert.doesNotMatch(refresh, /loadEntireOrderHistory\(\)/);
 });
 test('unchanged polls do not trigger global rendering', () => {

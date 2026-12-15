@@ -44,10 +44,14 @@ export function groupStatusLabel(group: OrderItemGroup): string {
   return [...counts].map(([status, count]) => `${count} ${statusLabels[status]}`).join(' · ');
 }
 
-/** Pending/new additions are canceled first; served items are last. */
+export function canCancelItem(item: ItemOrden) {
+  return item.estado !== 'CANCELADO' && item.estado !== 'ENTREGADO';
+}
+
+/** Newer pending additions are canceled first. Delivered quantities are immutable. */
 export function allocateCancellation(items: ItemOrden[], quantity: number): { id: string; cantidad: number }[] {
   const priority: Record<ItemOrden['estado'], number> = { PENDIENTE: 0, 'EN PREPARACION': 1, LISTO: 2, ENTREGADO: 3, CANCELADO: 4 };
-  const available = items.filter(item => item.estado !== 'CANCELADO');
+  const available = items.filter(canCancelItem);
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > available.reduce((sum, item) => sum + item.cantidad, 0)) {
     throw new Error('Selecciona una cantidad válida del producto.');
   }

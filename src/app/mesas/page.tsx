@@ -2,7 +2,7 @@
 
 import { CancelOrderItemDialog } from "@/components/CancelOrderItemDialog";
 import { OrderItemGroupTiming } from "@/components/OrderItemGroupTiming";
-import { groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
+import { canCancelItem, groupOrderItems, groupStatusLabel, type OrderItemGroup } from "@/lib/orderItems";
 import { formatBogotaDateTime } from "@/lib/dateUtils";
 import { openOrdersByTable } from "@/lib/openOrders";
 import { usePOSStore } from "@/lib/store";
@@ -47,8 +47,14 @@ import { Mesa, ItemOrden } from "@/lib/types";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 export default function MesasPage() {
-  const { mesas, updateMesaEstado, updateMesa, addMesa, deleteMesa, user, ordenes, isCajaCerrada } = usePOSStore(useShallow(state => ({ mesas: state.mesas, updateMesaEstado: state.updateMesaEstado, updateMesa: state.updateMesa, addMesa: state.addMesa, deleteMesa: state.deleteMesa, user: state.user, ordenes: state.ordenes, isCajaCerrada: state.isCajaCerrada })));
+  const { mesas: storedTables, updateMesaEstado, updateMesa, addMesa, deleteMesa, user, ordenes, isCajaCerrada } = usePOSStore(useShallow(state => ({ mesas: state.mesas, updateMesaEstado: state.updateMesaEstado, updateMesa: state.updateMesa, addMesa: state.addMesa, deleteMesa: state.deleteMesa, user: state.user, ordenes: state.ordenes, isCajaCerrada: state.isCajaCerrada })));
   const openByTable = useMemo(() => openOrdersByTable(ordenes), [ordenes]);
+  // An open account is authoritative even if the table label is stale.
+  const mesas = useMemo(() => storedTables.map(m => {
+    const order = openByTable.get(m.id);
+    return order ? { ...m, estado: m.estado === 'LISTA PAGAR' ? m.estado : 'EN PEDIDO' as const,
+      meseroId: order.meseroId, ordenActivaId: order.id } : m;
+  }), [storedTables, openByTable]);
   const [selectedMesaId, setSelectedMesaId] = useState<number | null>(null);
   const [isAddMesaOpen, setIsAddMesaOpen] = useState(false);
   const [isEditMode, setIsEditMode] = useState(false);
@@ -100,7 +106,7 @@ export default function MesasPage() {
     }
   };
 
-  const handleOpenMesa = (mesaId: number) => {
+  const handleOpenMesa = async (mesaId: number) => {
     if (isCajaCerrada) {
       toast({
         variant: "destructive",
@@ -118,7 +124,12 @@ export default function MesasPage() {
       });
       return;
     }
-    updateMesaEstado(mesaId, 'OCUPADA', user?.id);
+    try {
+      await updateMesaEstado(mesaId, 'OCUPADA', user?.id);
+    } catch (error) {
+      toast({ variant: 'destructive', title: 'No se pudo abrir la mesa', description: String(error) });
+      return;
+    }
     router.push(`/pedidos/${mesaId}`);
   };
 
@@ -179,15 +190,21 @@ export default function MesasPage() {
     setIsEditMode(true);
   };
 
-  const handleSaveEdit = () => {
+  const handleSaveEdit = async () => {
     if (!editMesa.id) return;
-    updateMesa(editMesa.id, editMesa);
+    try {
+      await updateMesa(editMesa.id, editMesa);
+    } catch (error) {
+      toast({ variant: 'destructive', title: 'No se pudo guardar la mesa', description: String(error) });
+      return;
+    }
     setIsEditMode(false);
   };
 
   const toggleFueraServicio = (mesa: Mesa) => {
     const nuevoEstado = mesa.estado === 'FUERA SERVICIO' ? 'LIBRE' : 'FUERA SERVICIO';
-    updateMesaEstado(mesa.id, nuevoEstado);
+    void updateMesaEstado(mesa.id, nuevoEstado).catch(error =>
+      toast({ variant: 'destructive', title: 'No se pudo cambiar la mesa', description: String(error) }));
   };
 
   const handleNuevoPedidoParaLlevar = async () => {
@@ -510,7 +527,7 @@ export default function MesasPage() {
 }
 
 function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFueraServicio, onDeleteMesa, getStatusColor, activeOrder }: any) {
-    const { isCajaCerrada, updateOrden, usuarios, updateMesaEstado } = usePOSStore(useShallow(state => ({ isCajaCerrada: state.isCajaCerrada, updateOrden: state.updateOrden, usuarios: state.usuarios, updateMesaEstado: state.updateMesaEstado })));
+    const { isCajaCerrada, usuarios, updateMesaEstado } = usePOSStore(useShallow(state => ({ isCajaCerrada: state.isCajaCerrada, usuarios: state.usuarios, updateMesaEstado: state.updateMesaEstado })));
     const router = useRouter();
     const { toast } = useToast();
     const isMesaOwnedByOther = user?.rol === 'MESERO' && mesa.meseroId && mesa.meseroId !== user.id;
@@ -522,6 +539,12 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
     const [cancelItemDialog, setCancelItemDialog] = useState<ItemOrden | OrderItemGroup | null>(null);
     const [isLiberarDialogOpen, setIsLiberarDialogOpen] = useState(false);
     const [isEliminarDialogOpen, setIsEliminarDialogOpen] = useState(false);
+
+    useEffect(() => {
+      if (activeOrder) setIsLiberarDialogOpen(false);
+      setIsModifying(false);
+      setCancelItemDialog(null);
+    }, [activeOrder?.id]);
 
     const isLlevar = mesa.zona === 'Para Llevar';
     const orderNum = mesa.id >= 101 ? mesa.id - 100 : mesa.id;
@@ -715,10 +738,10 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                         <li key={item.id || index} 
                           className={cn(
                             "flex justify-between items-center text-sm sm:text-base group relative transition-all duration-300 rounded-xl",
-                            isModifying && item.estado !== 'CANCELADO' ? "px-2 py-1.5 -mx-2 bg-red-500/5 cursor-pointer hover:bg-red-500/10 ring-1 ring-inset ring-red-500/20 active:scale-[0.98]" : ""
+                            isModifying && item.items.some(canCancelItem) ? "px-2 py-1.5 -mx-2 bg-red-500/5 cursor-pointer hover:bg-red-500/10 ring-1 ring-inset ring-red-500/20 active:scale-[0.98]" : ""
                           )}
                           onClick={() => {
-                            if (isModifying && item.estado !== 'CANCELADO' && !isMesaOwnedByOther) {
+                            if (isModifying && item.items.some(canCancelItem) && !isMesaOwnedByOther) {
                               setCancelItemDialog(item);
                             }
                           }}
@@ -741,7 +764,7 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                             <span className="font-black font-mono text-foreground/80 text-xs sm:text-sm">
                               ${(item.estado === 'CANCELADO' ? 0 : item.cantidad * item.precioUnitario).toLocaleString()}
                             </span>
-                            {isModifying && item.estado !== 'CANCELADO' ? (
+                            {isModifying && item.items.some(canCancelItem) ? (
                               <div className="flex items-center gap-1 text-red-500/90 bg-red-500/10 px-2 py-1 rounded-full border border-red-500/20 shadow-sm pointer-events-none">
                                 <Edit className="w-3 h-3" /> <span className="text-[7px] font-black uppercase tracking-widest">Cambiar</span>
                               </div>
@@ -816,7 +839,7 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                           : "bg-blue-500/10 text-blue-500 hover:bg-blue-500 hover:text-white border border-blue-500/20 hover:border-blue-500"
                       )} 
                       onClick={() => setIsModifying(!isModifying)}
-                      disabled={isCajaCerrada}
+                      disabled={isCajaCerrada || !activeOrder?.items.some(canCancelItem)}
                     >
                       {isModifying ? <Ban className="w-5 h-5" /> : <Edit className="w-5 h-5" />}
                       <span>{isModifying ? 'CANCELAR EDICIÓN' : 'MODIFICAR PEDIDO'}</span>
@@ -824,7 +847,10 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                   </div>
                 )}
                 
-                {mesa.estado !== 'LIBRE' && mesa.estado !== 'FUERA SERVICIO' && !(activeOrder && activeOrder.items && activeOrder.items.some((item: ItemOrden) => item.estado !== 'CANCELADO')) && (
+                {activeOrder && <p className="text-center text-xs font-bold text-amber-500">
+                  Pedido abierto · La mesa se libera al cobrar en Caja.
+                </p>}
+                {mesa.estado !== 'LIBRE' && mesa.estado !== 'FUERA SERVICIO' && !activeOrder && !isMesaOwnedByOther && (
                   <Button 
                     className="w-full h-10 mt-1 bg-slate-500/10 text-slate-400 hover:bg-slate-500 hover:text-white border border-slate-500/30 hover:border-slate-500 font-black text-[9px] sm:text-[10px] uppercase tracking-widest rounded-2xl transition-all shadow-sm flex items-center justify-center gap-2"
                     onClick={() => setIsLiberarDialogOpen(true)}
@@ -840,6 +866,7 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                       <Button 
                         variant="outline" 
                         className="h-10 border-border/50 bg-background/50 hover:bg-accent/50 text-muted-foreground hover:text-foreground gap-2 rounded-2xl transition-all" 
+                        disabled={!!activeOrder}
                         onClick={() => onStartEdit(mesa)}
                       >
                         <Edit className="w-4 h-4" /> 
@@ -888,7 +915,7 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
           onClose={() => { setCancelItemDialog(null); setIsModifying(false); }}
         />}
 
-        <AlertDialog open={isLiberarDialogOpen} onOpenChange={setIsLiberarDialogOpen}>
+        <AlertDialog open={isLiberarDialogOpen && !activeOrder} onOpenChange={setIsLiberarDialogOpen}>
           <AlertDialogContent className="bg-card border-border paper-texture rounded-[2rem] z-[110]">
             <AlertDialogHeader>
               <AlertDialogTitle className="font-headline text-2xl text-primary flex items-center gap-2">
@@ -896,7 +923,7 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                 ¿Liberar Mesa?
               </AlertDialogTitle>
               <AlertDialogDescription className="text-base text-foreground/80 mt-2">
-                ¿Estás seguro de liberar esta mesa? Esto cancelará el pedido actual si existe y dejará la mesa libre para nuevos pedidos.
+                Solo se pueden liberar mesas sin pedido. Se comprobará el estado de la mesa antes de continuar.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter className="mt-4 gap-2">
@@ -907,21 +934,9 @@ function MesaCard({ mesa, user, onOpenMesa, onVerPedido, onStartEdit, onToggleFu
                   e.preventDefault();
                   setIsLiberarDialogOpen(false);
                   setIsOpen(false);
-                  setTimeout(async () => {
-                    try {
-                      if (activeOrder) {
-                        await updateOrden(activeOrder.id, { estado: 'ANULADA' });
-                      }
-                      await updateMesaEstado(mesa.id, 'LIBRE');
-                    } catch (error) {
-                      console.error('No se pudo liberar la mesa. Datos preservados:', error);
-                      alert('No se confirmó la cancelación. Consulta caja antes de intentarlo nuevamente.');
-                    }
-                    if (typeof document !== 'undefined') {
-                      document.body.style.pointerEvents = 'auto';
-                      document.body.style.overflow = 'auto';
-                    }
-                  }, 50);
+                  void updateMesaEstado(mesa.id, 'LIBRE').catch((error: Error) => {
+                    toast({ variant: 'destructive', title: 'No se liberó la mesa', description: error.message });
+                  });
                 }}
               >
                 Aceptar

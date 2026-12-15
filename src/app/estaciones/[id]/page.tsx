@@ -25,11 +25,13 @@ import {
 } from "lucide-react";
 import { cn, getOrderIdentifier } from "@/lib/utils";
 import { Estacion } from "@/lib/types";
+import { useToast } from "@/hooks/use-toast";
 import { useState, useEffect } from "react";
 
 
 
 export default function StationPage() {
+  const { toast } = useToast();
   const { id } = useParams();
   const stationId = (id as string).toUpperCase() as Estacion;
   const { ordenes, usuarios, updateItemEstado, user } = usePOSStore(useShallow(state => ({ ordenes: state.ordenes, usuarios: state.usuarios, updateItemEstado: state.updateItemEstado, user: state.user })));
@@ -180,7 +182,8 @@ export default function StationPage() {
                       <Button 
                         size="sm" 
                         className="w-full bg-green-600 hover:bg-green-700 text-white font-black h-12 rounded-xl mt-2 shadow-lg"
-                        onClick={() => updateItemEstado(order.id, item.id, 'ENTREGADO')}
+                        onClick={() => updateItemEstado(order.id, item.id, 'ENTREGADO').catch(error =>
+                          toast({ variant: 'destructive', title: 'Entrega sin confirmar', description: error.message }))}
                       >
                         ENTREGADO 🤠
                       </Button>

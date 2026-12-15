@@ -48,9 +48,8 @@ interface POSState {
   updateMesa: (mesaId: number, updates: Partial<Mesa>) => Promise<void>;
   addMesa: (mesa: Mesa) => Promise<void>;
   deleteMesa: (mesaId: number) => Promise<void>;
-  addOrden: (orden: Orden) => Promise<void>;
+  saveComanda: (orden: Orden, nueva: boolean) => Promise<void>;
   updateOrden: (ordenId: string, updates: Partial<Orden>) => Promise<void>;
-  addItemsToOrden: (ordenId: string, newItems: ItemOrden[]) => Promise<void>;
   updateItemEstado: (ordenId: string, itemId: string, estado: EstadoComanda) => Promise<void>;
   cancelarItemsOrden: (ordenId: string, items: { id: string; cantidad: number }[], observaciones: string, usuarioId: string, solicitudId: string, reemplazoId?: string) => Promise<{ canceledItems: ItemOrden[]; replacementItems: ItemOrden[] }>;
   cancelarItemOrden: (ordenId: string, itemId: string, cantidad: number, observaciones: string, usuarioId: string, solicitudId: string, reemplazoId?: string) => Promise<{ canceledItem: ItemOrden; replacementItem?: ItemOrden }>;
@@ -94,6 +93,22 @@ const mapOrden = (o: any): Orden => ({
   items: (o.items || []).map(mapOrderItem)
 });
 
+async function checkCancellation(orderId: string, requested: { id: string; cantidad: number }[], replacement?: string) {
+  const { data, error } = await supabase.from('ordenes').select('id, items:items_orden(id,estado,cantidad)')
+    .eq('id', orderId).eq('estado', 'ABIERTA').single();
+  if (error || !data?.items) throw new Error('No se pudo verificar el pedido abierto.');
+  const active = data.items.filter(i => i.estado !== 'CANCELADO');
+  for (const item of requested) {
+    const current = active.find(i => i.id === item.id);
+    if (!current || current.estado === 'ENTREGADO' || current.cantidad < item.cantidad) {
+      throw new Error('No puedes cancelar un plato entregado o modificado. Actualiza el pedido.');
+    }
+  }
+  if (!replacement && requested.reduce((n, i) => n + i.cantidad, 0) >= active.reduce((n, i) => n + i.cantidad, 0)) {
+    throw new Error('No se puede dejar la mesa sin pedido. Selecciona un reemplazo.');
+  }
+}
+
 // Fetch complete financial history without PostgREST's 1,000-row truncation.
 const ORDER_HISTORY_PAGE_SIZE = 400;
 const ORDER_REFRESH_RECENT_LIMIT = 120;
@@ -118,8 +133,8 @@ async function loadEntireOrderHistory() {
 
 let sessionVersion = 0;
 let initializing = false;
-let lastTableNumber = 0;
-let lastTakeoutNumber = 0;
+let createRpcMissing = false;
+
 let realtimeSubscriptionCreated = false;
 let activeOrdersRefresh: Promise<void> | null = null;
 
@@ -220,7 +235,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
     const version = sessionVersion;
     set({ initialError: false });
     try {
-      const [usuariosRes, mesasRes, productosRes, menuRes, ordenesRes, permisosRes, configImpresorasRes, gastosRes, tables, takeout] = await Promise.all([
+      const [usuariosRes, mesasRes, productosRes, menuRes, ordenesRes, permisosRes, configImpresorasRes, gastosRes] = await Promise.all([
         supabase.from('usuarios').select('*'),
         supabase.from('mesas').select('*'),
         supabase.from('productos').select('*'),
@@ -229,15 +244,10 @@ export const usePOSStore = create<POSState>((set, get) => ({
         supabase.from('permisos').select('*'),
         supabase.from('configuracion_impresoras').select('*').eq('id', 'default').maybeSingle(),
         supabase.from('gastos').select('*').order('fecha', { ascending: false }),
-        supabase.from('ordenes').select('consecutivo').lt('mesa_id', 101).order('consecutivo', { ascending: false }).limit(1),
-        supabase.from('ordenes').select('consecutivo').gte('mesa_id', 101).order('consecutivo', { ascending: false }).limit(1)
       ]);
       if (version !== sessionVersion) return;
-      const error = ordenesRes.error || mesasRes.error || gastosRes.error || tables.error || takeout.error;
+      const error = ordenesRes.error || mesasRes.error || gastosRes.error;
       if (error) throw error;
-      lastTableNumber = tables.data?.[0]?.consecutivo || 0;
-      lastTakeoutNumber = takeout.data?.[0]?.consecutivo || 0;
-
       if (usuariosRes.error) console.error("Error al cargar usuarios de Supabase:", usuariosRes.error);
       if (productosRes.error) console.error("Error al cargar productos de Supabase:", productosRes.error);
       if (menuRes.error) console.error("Error al cargar menú de Supabase:", menuRes.error);
@@ -400,6 +410,8 @@ export const usePOSStore = create<POSState>((set, get) => ({
   refreshOrdenesYMesas: () => {
     if (activeOrdersRefresh) return activeOrdersRefresh;
     const version = sessionVersion;
+    const initialOrders = get().ordenes;
+    const initialTables = get().mesas;
     activeOrdersRefresh = (async () => {
     const [mesasRes, ordenesRes] = await Promise.all([
       supabase.from('mesas').select('*'),
@@ -422,6 +434,15 @@ export const usePOSStore = create<POSState>((set, get) => ({
 
     if (mesasRes.data && ordenesRes.data) {
       const ordenesMapped = ordenesRes.data.map(mapOrden);
+      const returned = new Set(ordenesMapped.map(o => o.id));
+      const missing = initialOrders.filter(o => o.estado === 'ABIERTA' && !returned.has(o.id));
+      // A late poll may have missed the 120 most recent payments.
+      if (missing.length) {
+        const verified = await supabase.from('ordenes').select('*, items:items_orden(*)')
+          .in('id', missing.map(o => o.id));
+        if (version !== sessionVersion) return;
+        if (verified.data) ordenesMapped.push(...verified.data.map(mapOrden));
+      }
       
       const mesasMapped = mesasRes.data.map((m: any) => ({
         id: m.id,
@@ -438,16 +459,18 @@ export const usePOSStore = create<POSState>((set, get) => ({
       // polls do not re-render every POS screen.
       const incoming = new Map(ordenesMapped.map(o => [o.id, o]));
       const previousOrders = get().ordenes;
-      const nextOrders = previousOrders
-        .filter(o => o.estado !== 'ABIERTA' || incoming.has(o.id))
-        .map(o => {
-          const latest = incoming.get(o.id);
-          incoming.delete(o.id);
-          return latest && JSON.stringify(latest) !== JSON.stringify(o) ? latest : o;
-        });
+      // Never infer cancellation from a partial response or undo a write
+      // confirmed after this request started.
+      const original = new Map(initialOrders.map(o => [o.id, o]));
+      const nextOrders = previousOrders.map(o => {
+        const latest = incoming.get(o.id);
+        incoming.delete(o.id);
+        if (o !== original.get(o.id) || !latest) return o;
+        return JSON.stringify(latest) !== JSON.stringify(o) ? latest : o;
+      });
       nextOrders.push(...incoming.values());
       const previousMesas = get().mesas;
-      const nextMesas = mesasMapped.sort((a, b) => a.id - b.id);
+      const nextMesas = previousMesas !== initialTables ? previousMesas : mesasMapped.sort((a, b) => a.id - b.id);
       const changedOrders = nextOrders.length !== previousOrders.length ||
         nextOrders.some((o, index) => o !== previousOrders[index]);
       const changedMesas = JSON.stringify(nextMesas) !== JSON.stringify(previousMesas);
@@ -720,47 +743,43 @@ export const usePOSStore = create<POSState>((set, get) => ({
     }
   },
   updateMesaEstado: async (mesaId, estado, meseroId) => {
+    const previous = get().mesas.find(m => m.id === mesaId);
+    if (!previous) throw new Error('Mesa desconocida.');
     const isLibre = estado === 'LIBRE';
-    set((state) => ({
-      mesas: state.mesas.map(m => m.id === mesaId ? { 
-        ...m, 
-        estado, 
-        meseroId: isLibre ? undefined : (meseroId !== undefined ? meseroId : m.meseroId),
+    const payload = isLibre ? { estado, mesero_id: null, orden_activa_id: null }
+      : { estado, mesero_id: meseroId };
+    try {
+      if (estado !== 'EN PEDIDO') {
+        if (get().ordenes.some(o => o.mesaId === mesaId && o.estado === 'ABIERTA')) {
+          throw new Error('La mesa tiene un pedido abierto. Debe cobrarse en Caja.');
+        }
+        const check = await supabase.from('ordenes').select('id')
+          .eq('mesa_id', mesaId).eq('estado', 'ABIERTA').limit(1);
+        if (check.error || !check.data || check.data.length) {
+          throw new Error('No se pudo confirmar que la mesa esté sin pedidos. Revisa Caja.');
+        }
+      }
+      const { data, error } = await supabase.from('mesas').update(payload)
+        .eq('id', mesaId).eq('estado', previous.estado).select('id').single();
+      if (error) throw new Error(error.message || 'No se pudo actualizar mesa');
+      if (!data) throw new Error('La mesa cambió. Actualiza el mapa.');
+      set(state => ({ mesas: state.mesas.map(m => m.id === mesaId ? {
+        ...m, estado, meseroId: isLibre ? undefined : meseroId ?? m.meseroId,
         ordenActivaId: isLibre ? undefined : m.ordenActivaId
-      } : m)
-    }));
-
-    const updatePayload: any = { estado };
-    if (isLibre) {
-      updatePayload.mesero_id = null;
-      updatePayload.orden_activa_id = null;
-    } else if (meseroId !== undefined) {
-      updatePayload.mesero_id = meseroId;
-    }
-
-    const { error } = await supabase.from('mesas').update(updatePayload).eq('id', mesaId);
-    if (error) {
-      console.error("Error al actualizar estado de mesa en Supabase:", error.message, "Detalles:", error.details, "Código:", error.code, error);
+      } : m) }));
+    } catch (error) {
       await get().refreshOrdenesYMesas();
-      throw new Error(error.message || 'No se pudo actualizar mesa');
+      throw error;
     }
   },
   updateMesa: async (mesaId, updates) => {
-    set((state) => ({ mesas: state.mesas.map(m => m.id === mesaId ? { ...m, ...updates } : m) }));
-    const dbUpdates: any = {};
-    if (updates.id !== undefined) dbUpdates.id = updates.id;
-    if (updates.numero !== undefined) dbUpdates.numero = updates.numero;
-    if (updates.zona !== undefined) dbUpdates.zona = updates.zona;
-    if (updates.capacidad !== undefined) dbUpdates.capacidad = updates.capacidad;
-    if (updates.estado !== undefined) dbUpdates.estado = updates.estado;
-    if (updates.meseroId !== undefined) dbUpdates.mesero_id = updates.meseroId;
-    if (updates.ordenActivaId !== undefined) dbUpdates.orden_activa_id = updates.ordenActivaId;
-    if (updates.tiempoAbierta !== undefined) dbUpdates.tiempo_abierta = updates.tiempoAbierta;
-
-    const { error } = await supabase.from('mesas').update(dbUpdates).eq('id', mesaId);
-    if (error) {
-      console.error("Error al actualizar mesa en Supabase:", error.message, "Detalles:", error.details, "Código:", error.code, error);
-    }
+    // An edit form can outlive the table's previous occupancy.
+    const { numero, zona, capacidad } = updates;
+    const { error } = await supabase.from('mesas').update({ numero, zona, capacidad }).eq('id', mesaId);
+    if (error) throw new Error(error.message);
+    set(state => ({ mesas: state.mesas.map(m => m.id === mesaId ? {
+      ...m, numero: numero ?? m.numero, zona: zona ?? m.zona, capacidad: capacidad ?? m.capacidad
+    } : m) }));
   },
   addMesa: async (mesa) => {
     set((state) => ({ mesas: [...state.mesas, mesa].sort((a, b) => a.id - b.id) }));
@@ -782,6 +801,9 @@ export const usePOSStore = create<POSState>((set, get) => ({
     }
   },
   deleteMesa: async (mesaId) => {
+    if (get().ordenes.some(o => o.mesaId === mesaId && o.estado === 'ABIERTA')) {
+      throw new Error('No se puede eliminar una mesa con pedido abierto.');
+    }
     const { error } = await supabase.from('mesas').delete().eq('id', mesaId);
     if (error) {
       console.error("Error al eliminar mesa de Supabase:", error);
@@ -789,55 +811,71 @@ export const usePOSStore = create<POSState>((set, get) => ({
     }
     set((state) => ({ mesas: state.mesas.filter(m => m.id !== mesaId) }));
   },
-  addOrden: async (orden) => {
-    const isParaLlevar = orden.mesaId >= 101;
-    const sameTypeOrders = get().ordenes.filter(o => isParaLlevar ? o.mesaId >= 101 : o.mesaId < 101);
-    const lastConsecutivo = sameTypeOrders.reduce((max, o) => (o.consecutivo && o.consecutivo > max ? o.consecutivo : max), isParaLlevar ? lastTakeoutNumber : lastTableNumber);
-    const optimisticConsecutivo = lastConsecutivo + 1;
-    const ordenWithConsecutivo = { 
-      consecutivo: optimisticConsecutivo,
-      ...orden 
-    };
-
-    set((state) => ({ ordenes: [...state.ordenes, ordenWithConsecutivo] }));
-    const { items, ...ordenData } = orden as any;
-
-    if (items && items.length > 0) {
-      for (const item of items) {
-        await get().decrementMenuItemStock(item.menuItemId, item.cantidad);
+  saveComanda: async (orden, nueva) => {
+    const { id, mesaId, items } = orden;
+    if (!items.length || get().isCajaCerrada) throw new Error('No se puede enviar esta comanda.');
+    try {
+      const open = await supabase.from('ordenes').select('id')
+        .eq('mesa_id', mesaId).eq('estado', 'ABIERTA');
+      if (open.error || !open.data) throw new Error('No se pudo verificar la mesa.');
+      if (open.data.some(row => row.id !== id) || (!nueva && !open.data.length)) {
+        throw new Error('El pedido de la mesa cambió. Revisa la cuenta antes de continuar.');
       }
-    }
-
-    const { error: orderError } = await supabase.from('ordenes').insert({
-      id: ordenData.id,
-      mesa_id: ordenData.mesaId,
-      mesero_id: ordenData.meseroId,
-      estado: ordenData.estado,
-      created_at: ordenData.createdAt,
-      updated_at: ordenData.updatedAt
-    });
-    if (orderError) {
-      console.error("Error al insertar orden en Supabase:", orderError);
-    }
-    if (items && items.length > 0) {
-      const { error: itemsError } = await supabase.from('items_orden').insert(items.map((i: any) => ({
-        id: i.id,
-        orden_id: ordenData.id,
-        menu_item_id: i.menuItemId,
-        nombre: i.nombre,
-        cantidad: i.cantidad,
-        precio_unitario: i.precioUnitario,
-        notas: i.notas,
-        estacion: i.estacion,
-        estado: i.estado,
-        created_at: i.createdAt
-      })));
-      if (itemsError) {
-        console.error("Error al insertar items de orden en Supabase:", itemsError);
+      // A retry after a lost response carries the original UUIDs. Never
+      // overwrite a previously served or canceled line.
+      const lines = items.map(i => ({
+        id: i.id, orden_id: id, menu_item_id: i.menuItemId, nombre: i.nombre,
+        cantidad: i.cantidad, precio_unitario: i.precioUnitario, notas: i.notas,
+        estacion: i.estacion, estado: i.estado, created_at: i.createdAt
+      }));
+      let created = false;
+      if (!open.data.length) {
+        if (!createRpcMissing) {
+          const rpc = await supabase.rpc('pos_crear_comanda', {
+            p_id: id, p_mesa: mesaId, p_mesero: orden.meseroId, p_fecha: orden.createdAt, p_platos: lines
+          });
+          // During rollout only fall back when PostgREST confirms the function is absent.
+          if (rpc.error?.code === 'PGRST202') createRpcMissing = true;
+          else if (rpc.error) throw new Error(rpc.error.message);
+          else created = true;
+        }
+        if (!created) {
+          const insert = await supabase.from('ordenes').insert({
+            id, mesa_id: mesaId, mesero_id: orden.meseroId, estado: 'ABIERTA',
+            created_at: orden.createdAt, updated_at: orden.updatedAt
+          });
+          if (insert.error) throw new Error(insert.error.message);
+        }
       }
+      if (!created) {
+        const write = await supabase.from('items_orden').insert(lines);
+        if (write.error && write.error.code !== '23505') throw new Error(write.error.message);
+      }
+      const confirmation = await supabase.from('ordenes').select('*, items:items_orden(*)')
+        .eq('id', id).eq('mesa_id', mesaId).eq('estado', 'ABIERTA').single();
+      if (confirmation.error || !confirmation.data) throw new Error('No se pudo verificar la comanda guardada.');
+      const saved = mapOrden(confirmation.data);
+      if (!items.every(i => saved.items.some(line => line.id === i.id && line.menuItemId === i.menuItemId &&
+          line.cantidad === i.cantidad && line.estado === i.estado))) {
+        throw new Error('Los platos guardados no coinciden. Revisa la cuenta.');
+      }
+      set(state => ({ ordenes: [...state.ordenes.filter(o => o.id !== id), saved] }));
+    } catch (error) {
+      await get().refreshOrdenesYMesas().catch(console.error);
+      throw error;
     }
+    // Inventory and the table label must never turn a confirmed sale into a resubmission.
+    if (get().mesas.find(m => m.id === mesaId)?.estado !== 'EN PEDIDO') {
+      await get().updateMesaEstado(mesaId, 'EN PEDIDO', orden.meseroId).catch(console.error);
+    }
+    const counts = new Map<string, number>();
+    for (const item of items) counts.set(item.menuItemId, (counts.get(item.menuItemId) || 0) + item.cantidad);
+    await Promise.all(Array.from(counts, ([key, qty]) => get().decrementMenuItemStock(key, qty).catch(console.error)));
   },
   updateOrden: async (ordenId, updates) => {
+    if (Object.keys(updates).some(key => !['rating', 'ratingObservacion'].includes(key))) {
+      throw new Error('Solo Caja puede cerrar un pedido.');
+    }
     set((state) => ({ ordenes: state.ordenes.map(o => o.id === ordenId ? { ...o, ...updates } : o) }));
     const dbUpdates: any = { ...updates };
     if (dbUpdates.rating !== undefined || dbUpdates.ratingObservacion !== undefined) {
@@ -854,53 +892,21 @@ export const usePOSStore = create<POSState>((set, get) => ({
       await get().refreshOrdenesYMesas();
       throw new Error(error.message || 'No se pudo actualizar orden');
     }
-    if (updates.estado === 'ANULADA') await get().refreshOrdenesYMesas();
-  },
-  addItemsToOrden: async (ordenId, newItems) => {
-    set((state) => ({
-      ordenes: state.ordenes.map(o => o.id === ordenId ? { ...o, items: [...(o.items || []), ...newItems] } : o)
-    }));
-
-    if (newItems && newItems.length > 0) {
-      for (const item of newItems) {
-        await get().decrementMenuItemStock(item.menuItemId, item.cantidad);
-      }
-    }
-
-    const { error } = await supabase.from('items_orden').insert(newItems.map((i: any) => ({
-      id: i.id,
-      orden_id: ordenId,
-      menu_item_id: i.menuItemId,
-      nombre: i.nombre,
-      cantidad: i.cantidad,
-      precio_unitario: i.precioUnitario,
-      notas: i.notas,
-      estacion: i.estacion,
-      estado: i.estado,
-      created_at: i.createdAt
-    })));
-    if (error) {
-      console.error("Error al añadir items a la orden en Supabase:", error);
-    }
   },
   updateItemEstado: async (ordenId, itemId, estado) => {
-    if (get().ordenes.find(order => order.id === ordenId)?.items.find(item => item.id === itemId)?.estado === 'CANCELADO') return;
-    set((state) => ({
-      ordenes: state.ordenes.map(o => 
-        o.id === ordenId 
-          ? { ...o, items: o.items.map(i => i.id === itemId ? { ...i, estado } : i) }
-          : o
-      )
-    }));
+    if (estado === 'CANCELADO') throw new Error('Usa la cancelación por unidades.');
     const { data, error } = await supabase.from('items_orden').update({ estado })
-      .eq('id', itemId).eq('orden_id', ordenId).neq('estado', 'CANCELADO').select('id');
+      .eq('id', itemId).eq('orden_id', ordenId).neq('estado', 'CANCELADO').neq('estado', 'ENTREGADO').select('id');
     if (error || !data?.length) {
-      if (error) console.error("Error al actualizar estado de item de orden en Supabase:", error);
       await get().refreshOrdenesYMesas();
+      throw new Error('No se confirmó la entrega. Revisa el estado del plato.');
     }
+    set(state => ({ ordenes: state.ordenes.map(o => o.id === ordenId
+      ? { ...o, items: o.items.map(i => i.id === itemId ? { ...i, estado } : i) } : o) }));
   },
   cancelarItemsOrden: async (ordenId, items, observaciones, usuarioId, solicitudId, reemplazoId) => {
     if (!items.length || items.some(item => !Number.isInteger(item.cantidad) || item.cantidad < 1)) throw new Error('Selecciona una cantidad válida.');
+    await checkCancellation(ordenId, items, reemplazoId);
     const { data, error } = await supabase.rpc('cancelar_items_orden', {
       p_orden_id: ordenId, p_items: items, p_usuario_id: usuarioId, p_solicitud_id: solicitudId,
       p_observaciones: observaciones.trim() || null, p_reemplazo_id: reemplazoId || null,
@@ -913,6 +919,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
   },
   cancelarItemOrden: async (ordenId, itemId, cantidad, observaciones, usuarioId, solicitudId, reemplazoId) => {
     if (!Number.isInteger(cantidad) || cantidad < 1) throw new Error('Selecciona una cantidad válida.');
+    await checkCancellation(ordenId, [{ id: itemId, cantidad }], reemplazoId);
     const { data, error } = await supabase.rpc('cancelar_item_orden', {
       p_orden_id: ordenId, p_item_id: itemId, p_cantidad: cantidad,
       p_usuario_id: usuarioId, p_solicitud_id: solicitudId,
@@ -1052,51 +1059,40 @@ export const usePOSStore = create<POSState>((set, get) => ({
     if (error) console.error("Error al eliminar menu item de Supabase:", error);
   },
   closeOrden: async (ordenId, mesaId, metodoPago, propina) => {
-    
-    const operationalTimestamp = getBogotaISOString();
-
-    set((state) => {
-      const targetOrden = state.ordenes.find(o => o.id === ordenId);
-      const updatedItems = targetOrden 
-        ? targetOrden.items.map(i => i.estado !== 'CANCELADO' ? { ...i, estado: 'ENTREGADO' as const } : i) 
-        : [];
-        
-      return {
-        ordenes: state.ordenes.map(o => o.id === ordenId ? { ...o, estado: 'CERRADA', metodoPago, propina, updatedAt: operationalTimestamp, items: updatedItems } : o),
-        mesas: state.mesas.map(m => m.id === mesaId ? { ...m, estado: 'LIBRE', meseroId: undefined, ordenActivaId: undefined } : m)
-      };
-    });
-
-    const targetOrden = get().ordenes.find(o => o.id === ordenId);
-
-    const updates: any[] = [
-      supabase.from('ordenes').update({ 
-        estado: 'CERRADA', 
-        metodo_pago: metodoPago, 
-        propina: propina || 0,
-        updated_at: operationalTimestamp
-      }).eq('id', ordenId),
-      supabase.from('mesas').update({ estado: 'LIBRE', mesero_id: null, orden_activa_id: null }).eq('id', mesaId)
-    ];
-
-    if (targetOrden?.items && targetOrden.items.length > 0) {
-      const itemsToUpdate = targetOrden.items.filter(i => i.estado !== 'CANCELADO');
-      if (itemsToUpdate.length > 0) {
-        updates.push(
-          supabase.from('items_orden').update({ estado: 'ENTREGADO' }).in('id', itemsToUpdate.map(i => i.id)).neq('estado', 'CANCELADO')
-        );
-      }
+    const order = get().ordenes.find(o => o.id === ordenId && o.mesaId === mesaId && o.estado === 'ABIERTA');
+    if (!order || !metodoPago || !order.items.some(i => i.estado !== 'CANCELADO')) {
+      throw new Error('No hay un pedido cobrable. Actualiza Caja.');
     }
-
-    const results = await Promise.all(updates);
-    const orderRes = results[0];
-    const mesaRes = results[1];
-    const failed = results.find(r => r.error)?.error;
-    if (failed) {
-      console.error('Cierre de orden incompleto:', failed);
+    const now = getBogotaISOString();
+    const current = await supabase.from('ordenes').select('*, items:items_orden(*)')
+      .eq('id', ordenId).eq('mesa_id', mesaId).eq('estado', 'ABIERTA').single();
+    const bill = (o: Orden) => JSON.stringify(o.items.filter(i => i.estado !== 'CANCELADO')
+      .map(i => [i.id, i.cantidad, i.precioUnitario]).sort());
+    if (current.error || !current.data || bill(mapOrden(current.data)) !== bill(order)) {
       await get().refreshOrdenesYMesas();
-      throw new Error('Cierre no confirmado. Verifique estado de orden antes de repetir el cobro: ' + failed.message);
+      throw new Error('El pedido cambió o no pudo verificarse. Revisa el total en Caja.');
     }
+    const payment = await supabase.from('ordenes').update({
+      estado: 'CERRADA', metodo_pago: metodoPago, propina: propina || 0, updated_at: now
+    }).eq('id', ordenId).eq('mesa_id', mesaId).eq('estado', 'ABIERTA')
+      .eq('updated_at', current.data.updated_at).select('id').single();
+    if (payment.error || !payment.data) {
+      await get().refreshOrdenesYMesas();
+      throw new Error('Cierre no confirmado. Verifique estado de orden antes de repetir el cobro.');
+    }
+    set(state => ({ ordenes: state.ordenes.map(o => o.id === ordenId
+      ? { ...o, estado: 'CERRADA', metodoPago, propina, updatedAt: now,
+          items: o.items.map(i => i.estado === 'CANCELADO' ? i : { ...i, estado: 'ENTREGADO' }) }
+      : o) }));
+    // The payment is committed. Never prompt a second charge if housekeeping fails.
+    try {
+      const delivered = await supabase.from('items_orden').update({ estado: 'ENTREGADO' })
+        .in('id', order.items.map(i => i.id)).neq('estado', 'CANCELADO');
+      if (delivered.error) throw delivered.error;
+    } catch (error) {
+      console.error('Pago guardado. No se pudo actualizar la entrega.', error);
+    }
+    await get().updateMesaEstado(mesaId, 'LIBRE').catch(console.error);
   },
   togglePermiso: async (rol, label) => {
     const state = get();

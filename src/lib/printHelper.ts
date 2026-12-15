@@ -11,7 +11,8 @@ import { groupOrderItems } from './orderItems';
 export async function printKitchenTickets(
   mesaNumero: number,
   meseroNombre: string,
-  newItems: ItemOrden[]
+  newItems: ItemOrden[],
+  mesaId = mesaNumero
 ): Promise<void> {
   const store = usePOSStore.getState();
   const { printTicket, printerMappings } = store;
@@ -43,12 +44,12 @@ export async function printKitchenTickets(
       // Comandos ESC/POS estándar para impresión térmica
       const data: any[] = [];
 
-      const mesa = store.mesas.find(m => m.id === mesaNumero || m.numero === mesaNumero);
-      const isParaLlevar = mesa?.zona === 'Para Llevar' || mesaNumero >= 100;
-      const activeOrder = store.ordenes.find(o => o.mesaId === mesaNumero && o.estado === 'ABIERTA');
+      const mesa = store.mesas.find(m => m.id === mesaId);
+      const isParaLlevar = mesa?.zona === 'Para Llevar' || mesaId >= 101;
+      const activeOrder = store.ordenes.find(o => o.mesaId === mesaId && o.estado === 'ABIERTA');
       const consecutivo = activeOrder?.consecutivo;
       
-      const orderIdStr = activeOrder ? getOrderIdentifier({ mesaId: mesaNumero, consecutivo, id: activeOrder.id }) : (isParaLlevar ? 'PLL-NUEVO' : 'ORD-NUEVO');
+      const orderIdStr = activeOrder ? getOrderIdentifier({ mesaId, consecutivo, id: activeOrder.id }) : (isParaLlevar ? 'PLL-NUEVO' : 'ORD-NUEVO');
 
       data.push('\x1B\x40'); // Inicializar impresora
       data.push('\x1B\x61\x01'); // Centrar texto
@@ -124,7 +125,8 @@ export async function printModificacionTicket(
   meseroNombre: string,
   cancelados: ItemOrden[],
   agregados: ItemOrden[],
-  observaciones?: string
+  observaciones?: string,
+  mesaId = mesaNumero
 ): Promise<void> {
   const store = usePOSStore.getState();
   const { printTicket, printerMappings } = store;
@@ -149,12 +151,12 @@ export async function printModificacionTicket(
       const now = new Date();
 
       const data: any[] = [];
-      const mesa = store.mesas.find(m => m.id === mesaNumero || m.numero === mesaNumero);
-      const isParaLlevar = mesa?.zona === 'Para Llevar' || mesaNumero >= 100;
-      const activeOrder = store.ordenes.find(o => o.mesaId === mesaNumero && o.estado === 'ABIERTA');
+      const mesa = store.mesas.find(m => m.id === mesaId);
+      const isParaLlevar = mesa?.zona === 'Para Llevar' || mesaId >= 101;
+      const activeOrder = store.ordenes.find(o => o.mesaId === mesaId && o.estado === 'ABIERTA');
       const consecutivo = activeOrder?.consecutivo;
       
-      const orderIdStr = activeOrder ? getOrderIdentifier({ mesaId: mesaNumero, consecutivo, id: activeOrder.id }) : (isParaLlevar ? 'PLL-NUEVO' : 'ORD-NUEVO');
+      const orderIdStr = activeOrder ? getOrderIdentifier({ mesaId, consecutivo, id: activeOrder.id }) : (isParaLlevar ? 'PLL-NUEVO' : 'ORD-NUEVO');
 
       data.push('\x1B\x40'); // Inicializar
       data.push('\x1B\x61\x01'); // Centrar
