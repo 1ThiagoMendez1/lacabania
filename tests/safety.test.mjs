@@ -58,18 +58,18 @@ test('Bogotá business day remains stable across UTC midnight', () => {
   assert.equal(exported.getBogotaHour(new Date('2026-10-19T02:00:00Z')), 21);
 });
 
-test('dashboard separates real calendar date from operative closure date', () => {
+test('dashboard uses the Colombian calendar without a manual date warning', () => {
   const dashboard = readFileSync(join(root, 'src/app/dashboard/page.tsx'), 'utf8');
   assert.match(dashboard, /Ventas \(\$\{dashboardToday\}\)/);
-  assert.match(dashboard, /Fecha operativa desactualizada/);
+  assert.doesNotMatch(dashboard, /Fecha operativa desactualizada|Sincronizar Hoy/);
   assert.match(dashboard, /if \(ordenes\.some\(o => o\.estado === 'ABIERTA'\)\)/);
   assert.match(dashboard, /getBogotaHour\(date\)/);
 });
 
-test('stale stored operative dates are repaired only when there are no open orders', () => {
+test('the operating day is independent of legacy local storage', () => {
   const store = readFileSync(join(root, 'src/lib/store.ts'), 'utf8');
-  assert.match(store, /savedFecha < todayInBogota && !hasOpenOrders/);
-  assert.match(store, /const hasOpenOrders = ordenesMapped\.some/);
+  assert.doesNotMatch(store, /fecha_operativa|setFechaOperativa/);
+  assert.match(store, /const activeFecha = getBogotaDateString\(\)/);
 });
 
 test('Bogotá midnight is handled with 00:xx hours, not invalid hour 24', () => {

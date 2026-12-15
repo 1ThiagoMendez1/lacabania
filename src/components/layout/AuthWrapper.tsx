@@ -5,7 +5,6 @@ import { useShallow } from 'zustand/react/shallow';
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { TopHeader } from "@/components/layout/TopHeader";
-import { DailyCloseReminder } from "@/components/layout/DailyCloseReminder";
 import { WorkspaceChristmasBanner, WorkspaceChristmasEdges } from "@/components/seasonal/WorkspaceChristmas";
 import { FloatingDock, ALL_MENU_ITEMS } from "@/components/layout/FloatingDock";
 
@@ -17,11 +16,38 @@ export default function AuthWrapper({ children }: { children: React.ReactNode })
   const historyStatus = usePOSStore(state => state.historyStatus);
   const loadHistory = usePOSStore(state => state.loadHistory);
   const needsHistory = ['/dashboard', '/cierre', '/personal'].includes(pathname) || pathname.startsWith('/reportes/');
-  const canClose = user?.rol === 'ADMINISTRADOR' || user?.rol === 'CAJERO';
+  useEffect(() => {
+    if (isInitialized && needsHistory) void loadHistory();
+  }, [isInitialized, needsHistory, loadHistory]);
 
   useEffect(() => {
-    if (isInitialized && (needsHistory || canClose)) void loadHistory();
-  }, [isInitialized, needsHistory, canClose, loadHistory]);
+    if (!user || !isInitialized) return;
+    const { syncBusinessDay, refreshCierresDiarios } = usePOSStore.getState();
+    const refresh = () => {
+      syncBusinessDay();
+      if (document.visibilityState !== 'hidden') void refreshCierresDiarios();
+    };
+    // Align with minute boundaries so midnight is not delayed by the mount time.
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        refresh();
+        schedule();
+      }, 60_000 - Date.now() % 60_000);
+    };
+    syncBusinessDay();
+    schedule();
+    window.addEventListener('focus', refresh);
+    window.addEventListener('daily-close-changed', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('daily-close-changed', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [user, isInitialized]);
+
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
@@ -121,9 +147,8 @@ export default function AuthWrapper({ children }: { children: React.ReactNode })
         and bottom padding to account for FloatingDock 
       */}
       <main className="holiday-workspace-main relative z-10 flex-1 w-full pt-20 pb-28 md:pb-32 px-4 md:px-8 mx-auto max-w-7xl overflow-x-hidden">
-        {canClose && historyStatus === 'ready' && <DailyCloseReminder />}
-        {historyStatus === 'error' && (canClose || needsHistory) && (
-          <div role="alert">No se pudo cargar el historial para verificar los cierres. <button className="underline" onClick={loadHistory}>Reintentar</button></div>
+        {historyStatus === 'error' && needsHistory && (
+          <div role="alert">No se pudo cargar el historial de pedidos. <button className="underline" onClick={loadHistory}>Reintentar</button></div>
         )}
         <WorkspaceChristmasBanner />
         <div className="holiday-content">

@@ -9,8 +9,8 @@ const dashboard = readFileSync(join(root, 'src/app/dashboard/page.tsx'), 'utf8')
 const cierre = readFileSync(join(root, 'src/app/cierre/page.tsx'), 'utf8');
 
 test('pre-close and dashboard both calculate the real Bogotá day rather than stale August operative date', () => {
-  assert.match(dashboard, /const activeCloseDate = cierreFecha \|\| dashboardToday/);
-  assert.match(dashboard, /const activeDate = cierreFecha \|\| dashboardToday/);
+  assert.match(dashboard, /const activeCloseDate = dashboardToday/);
+  assert.match(dashboard, /const activeDate = dashboardToday/);
   assert.match(dashboard, /const kpiVentasCerradas = useMemo/);
   assert.match(dashboard, /orderDate === dashboardToday/);
   assert.match(dashboard, /const ventasCerradas = history\.closed\.get\(activeCloseDate\)/);
@@ -28,11 +28,12 @@ test('pre-close cannot approve live orders from an old operative date', () => {
 test('administrative zero-income close rejects sales and does not advance historic operative dates', () => {
   assert.match(dashboard, /disabled=\{ventasCerradas\.length > 0 \|\| pedidosAbiertosHoy > 0 \|\| isSubmittingCierre\}/);
   assert.match(dashboard, /Cierre de \$0 bloqueado/);
-  assert.match(dashboard, /if \(fechaCierre === dashboardToday\) handleIniciarSiguienteDia\(fechaCierre\)/);
+  assert.doesNotMatch(dashboard, /handleIniciarSiguienteDia|setFechaOperativa/);
+  assert.match(dashboard, /if \(fechaCierre === getBogotaDateString\(\)\) setCajaCerrada\(true\)/);
 });
 
 test('dedicated close route defaults to today and applies the explicitly selected historical date consistently', () => {
-  assert.match(cierre, /const fechaCierreHoy = getBogotaDateString\(\)/);
+  assert.match(cierre, /const fechaCierreHoy = fechaOperativa \|\| getBogotaDateString\(\)/);
   assert.match(cierre, /const fechaCierre = selectedDate \|\| fechaCierreHoy/);
   assert.match(cierre, /gastos\.filter\(g => g\.fecha === fechaCierre\)/);
   assert.match(cierre, /const closureData = \{\s*fecha: fechaCierre/);

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(join(dirname(dirname(fileURLToPath(import.meta.url))), 'src/app/dashboard/page.tsx'), 'utf8');
-const closing = src.split('const handleConfirmarCierre = async')[1]?.split('const handleIniciarSiguienteDia')[0] || '';
+const closing = src.split('const handleConfirmarCierre = async')[1]?.split('const mesasOcupadas')[0] || '';
 
 test('cash closure requires server confirmation before persisting local success', () => {
   const insert = closing.indexOf(".from('cierres_diarios').insert(");
@@ -38,7 +38,7 @@ test('secondary cash close route also waits for Supabase and ignores canceled it
   assert.match(block, /if \(hasBlockingOpenOrder\(ordenes, fechaCierre, fechaCierreHoy\)\)/);
   assert.match(block, /finally \{/);
   assert.match(secondary, /filter\(\(item: any\) => item.estado !== 'CANCELADO'\)/);
-  assert.match(secondary, /el día operativo es \{fechaOperativa\}/);
+  assert.doesNotMatch(secondary, /el día operativo es|Fechas pendientes de cierre/);
 });
 test('reopening a cash day updates local state only after the database permits it', () => {
   const secondary = readFileSync(join(dirname(dirname(fileURLToPath(import.meta.url))), 'src/app/cierre/page.tsx'), 'utf8');

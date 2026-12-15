@@ -22,7 +22,7 @@ import {
 import { cn, formatCurrencyInput, parseCurrencyInput } from "@/lib/utils";
 import { usePOSStore } from "@/lib/store";
 import { formatBogotaDateTime, getBogotaDateString, getBogotaISOString, getBogotaCurrentDate, toBogotaDate } from '@/lib/dateUtils';
-import { getPendingCloseDays, hasBlockingOpenOrder, isValidBusinessDate, orderBusinessDate } from "@/lib/dailyClose";
+import { hasBlockingOpenOrder, isValidBusinessDate, orderBusinessDate } from "@/lib/dailyClose";
 import { supabase } from "@/lib/supabase";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useState, useEffect, useMemo } from "react";
@@ -43,20 +43,16 @@ export default function CierrePage() {
 
 function CierreContent() {
   const searchParams = useSearchParams();
-  const { ordenes, mesas, gastos, isCajaCerrada, setCajaCerrada, user, fechaOperativa, setFechaOperativa, usuarios, addGasto, deleteGasto, cierresDiarios, cierresLoaded, cierresError, refreshCierresDiarios } = usePOSStore();
+  const { ordenes, mesas, gastos, isCajaCerrada, setCajaCerrada, user, fechaOperativa, usuarios, addGasto, deleteGasto, cierresDiarios, cierresLoaded, cierresError, refreshCierresDiarios } = usePOSStore();
   const { toast } = useToast();
   const [historialCierres, setHistorialCierres] = useState<any[]>([]);
   const [expandedCloseIdx, setExpandedCloseIdx] = useState<number | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedCierreReport, setSelectedCierreReport] = useState<any | null>(null);
   const [isPreCierreOpen, setIsPreCierreOpen] = useState(false);
-  const [selectedDate, setSelectedDate] = useState('');
-  useEffect(() => {
-    const readDate = () => {
-      const date = searchParams.get('fecha') || '';
-      setSelectedDate(isValidBusinessDate(date) && date <= getBogotaDateString() ? date : '');
-    };
-    readDate();
+  const selectedDate = useMemo(() => {
+    const date = searchParams.get('fecha') || '';
+    return isValidBusinessDate(date) && date < getBogotaDateString() ? date : '';
   }, [searchParams]);
 
   const [gastoCategoria, setGastoCategoria] = useState("Insumos");
@@ -99,14 +95,13 @@ function CierreContent() {
   };
 
   // Closing 'Hoy' must use today's Bogotá date, not stale localStorage state.
-  const fechaCierreHoy = getBogotaDateString();
+  const fechaCierreHoy = fechaOperativa || getBogotaDateString();
   const fechaCierre = selectedDate || fechaCierreHoy;
-  const pendingDays = useMemo(() => getPendingCloseDays(ordenes, gastos, cierresDiarios, fechaCierreHoy), [ordenes, gastos, cierresDiarios, fechaCierreHoy]);
-  const selectCloseDate = (date: string) => {
-    setSelectedDate(date);
+  useEffect(() => {
     setIsPreCierreOpen(false);
-    window.history.replaceState(null, '', `/cierre?fecha=${date}`);
-  };
+    setGastoDescripcion("");
+    setGastoValor("");
+  }, [fechaCierre]);
 
   // Cálculos de ventas
   const ventasCerradas = useMemo(() => ordenes.filter(o =>
@@ -276,8 +271,7 @@ function CierreContent() {
       } catch (storageError) {
         console.warn('El cierre fue confirmado en BD pero falló la copia local:', storageError);
       }
-      if (fechaCierre === fechaCierreHoy) {
-        setFechaOperativa(fechaCierreHoy);
+      if (fechaCierre === getBogotaDateString()) {
         setCajaCerrada(true);
       }
       window.dispatchEvent(new Event('daily-close-changed'));
@@ -313,28 +307,20 @@ function CierreContent() {
           </div>
           <h2 className="text-2xl md:text-3xl font-headline text-foreground">Cierre Diario</h2>
         </div>
-        <p className="text-sm text-muted-foreground">Revisa y cierra cada fecha con actividad para mantener las cuentas al día.</p>
+        <p className="text-sm text-muted-foreground">Consulta las ventas, los gastos y los cierres registrados.</p>
       </header>
 
-      <section aria-label="Fechas pendientes de cierre" className="mb-6 rounded-2xl border border-border p-4 space-y-3">
-        <h3 className="font-bold">Días por cerrar</h3>
-        <p className="text-sm text-muted-foreground">Selecciona una fecha para revisar sus ventas y gastos. Cerrar un día anterior conserva la operación de hoy.</p>
-        {!cierresLoaded || cierresError ? <p role="status" className="text-sm">{cierresError ? 'No se pudieron comprobar los cierres.' : 'Consultando cierres…'}</p> : <div className="flex flex-wrap gap-2 max-h-64 overflow-y-auto">
-          <Button variant={fechaCierre === fechaCierreHoy ? 'default' : 'outline'} onClick={() => selectCloseDate(fechaCierreHoy)}>Hoy · {fechaCierreHoy}</Button>
-          {pendingDays.filter(day => day.fecha < fechaCierreHoy).map(day => <Button key={day.fecha} variant={fechaCierre === day.fecha ? 'default' : 'outline'} onClick={() => selectCloseDate(day.fecha)}>
-            {day.fecha} · {day.pedidos} pedido(s)
-          </Button>)}
-        </div>}
-      </section>
-      {fechaOperativa && fechaOperativa !== getBogotaDateString() && (
-        <div role="alert" className="mb-4 rounded-xl border border-amber-500/50 bg-amber-500/10 p-4 flex items-start gap-3 text-amber-500">
-          <AlertTriangle className="h-5 w-5 shrink-0" />
-          <p className="text-sm">
-            Atención: el día operativo es {fechaOperativa}, pero hoy en Colombia es {getBogotaDateString()}.
-            Revisa las órdenes pendientes antes de cerrar una fecha anterior.
-          </p>
-        </div>
-      )}
+      <div className="mb-6 flex flex-wrap items-center gap-3">
+        <label htmlFor="close-date">Fecha del cierre</label>
+        <Input id="close-date" className="w-auto" type="date" max={fechaCierreHoy}
+          value={fechaCierre} onChange={event => {
+            const date = event.target.value;
+            if (!isValidBusinessDate(date) || date > fechaCierreHoy) return;
+            window.history.replaceState(null, '', date === fechaCierreHoy ? '/cierre' : `/cierre?fecha=${date}`);
+          }} />
+        {selectedDate && <Button variant="outline" onClick={() => window.history.replaceState(null, '', '/cierre')}>Hoy</Button>}
+        {cierresError && <Button variant="outline" onClick={refreshCierresDiarios}>Reintentar consulta de cierres</Button>}
+      </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         
         <div className="lg:col-span-2 space-y-6">
@@ -646,7 +632,7 @@ function CierreContent() {
                     <AlertTriangle className="w-6 h-6 shrink-0" />
                     <div>
                       <p className="text-sm font-bold">¿Caja cerrada por error?</p>
-                      <p className="text-xs">Como administrador, puedes reabrir la caja del día operativo actual. Esto eliminará el reporte de cierre.</p>
+                      <p className="text-xs">Como administrador, puedes reabrir la caja de la fecha seleccionada. Esto eliminará el reporte de cierre.</p>
                     </div>
                   </div>
                   <Button 

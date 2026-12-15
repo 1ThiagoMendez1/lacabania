@@ -1,4 +1,4 @@
-# Pedidos por unidades y recordatorios de cierre
+# Pedidos por unidades y cierres opcionales
 
 Base: rama `v1.1.3`.
 
@@ -15,9 +15,9 @@ Base: rama `v1.1.3`.
 
 ## Cierres
 
-Administradores y cajeros ven un aviso persistente y un recordatorio al ingresar cuando existen fechas anteriores pendientes. Pueden continuar atendiendo. El aviso desaparece cuando la base confirma los cierres; no depende de cierres guardados únicamente en el navegador.
+Los cierres son opcionales. El historial solo muestra cierres registrados. Un día sin cierre conserva sus pedidos y gastos sin generar avisos. La fecha operativa sigue el calendario de Bogotá, incluso con pedidos abiertos. Cada venta se contabiliza en la fecha del pago.
 
-La pantalla Cierre Diario permite elegir cada fecha pendiente. Solo cuentan fechas con pedidos o gastos; los días sin actividad no generan pendientes. Un pedido iniciado antes de medianoche y pagado después representa actividad en ambas fechas, pero el ingreso se cuenta solo el día del pago en Colombia.
+Cierre Diario muestra hoy por defecto y permite elegir una fecha anterior de forma manual. Al cerrar hoy, la caja permanece cerrada hasta la medianoche de Colombia o hasta que un administrador la reabra.
 
 El cierre de hoy se bloquea si queda cualquier pedido abierto. Para una fecha anterior, bloquean los pedidos abiertos iniciados ese día o antes; pedidos nuevos de hoy permiten regularizar los días anteriores. Cerrar una fecha anterior no adelanta la fecha operativa ni cierra la caja de hoy.
 
@@ -38,6 +38,6 @@ El frontend detecta si falta el RPC y explica que debe instalarse la actualizaci
 
 ## Validación
 
-`npm run check` ejecuta TypeScript y las pruebas, incluidas pruebas reales del SQL con PostgreSQL embebido (PGlite), sin conectar con producción. Cubren cancelaciones parciales y completas, reintentos, existencias, reemplazos, errores de auditoría con rollback, pedidos pagados, cantidades inválidas, recuperación histórica de horas, fechas colombianas, pendientes y bloqueos del cierre.
+`npm run check` ejecuta TypeScript y las pruebas, incluidas pruebas reales del SQL con PostgreSQL embebido (PGlite), sin conectar con producción. Cubren cancelaciones parciales y completas, reintentos, existencias, reemplazos, errores de auditoría con rollback, pedidos pagados, cantidades inválidas, recuperación histórica de horas, fechas colombianas y bloqueos del cierre.
 
 `npm run build` comprueba la compilación de producción. Las impresoras físicas y el despliegue sobre la base real deben verificarse en la instalación objetivo.

@@ -30,7 +30,6 @@ import {
   ArrowRight,
   FolderClosed,
   Receipt,
-  RefreshCcw
 } from "lucide-react";
 import { 
   BarChart, 
@@ -45,7 +44,7 @@ import { cn, formatCurrencyInput, parseCurrencyInput, getOrderIdentifier } from 
 import { openOrdersByTable } from "@/lib/openOrders";
 import { usePOSStore } from "@/lib/store";
 import { useShallow } from 'zustand/react/shallow';
-import { getBogotaDateString, getBogotaHour, getBogotaISOString, getBogotaCurrentDate, toBogotaDate } from '@/lib/dateUtils';
+import { getBogotaDateString, getBogotaHour, getBogotaISOString, formatBogotaDateTime, toBogotaDate } from '@/lib/dateUtils';
 import { supabase } from "@/lib/supabase";
 import { 
   Dialog, 
@@ -65,13 +64,11 @@ import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 import { Gasto } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
-import { format } from "date-fns";
-import { es } from "date-fns/locale";
 
 
 
 export default function DashboardPage() {
-  const { ordenes, mesas, isCajaCerrada, setCajaCerrada, user, fechaOperativa, setFechaOperativa, usuarios, productos, gastos, addGasto, deleteGasto } = usePOSStore(useShallow(state => ({ ordenes: state.ordenes, mesas: state.mesas, isCajaCerrada: state.isCajaCerrada, setCajaCerrada: state.setCajaCerrada, user: state.user, fechaOperativa: state.fechaOperativa, setFechaOperativa: state.setFechaOperativa, usuarios: state.usuarios, productos: state.productos, gastos: state.gastos, addGasto: state.addGasto, deleteGasto: state.deleteGasto })));
+  const { ordenes, mesas, isCajaCerrada, setCajaCerrada, user, fechaOperativa, usuarios, productos, gastos, addGasto, deleteGasto } = usePOSStore(useShallow(state => ({ ordenes: state.ordenes, mesas: state.mesas, isCajaCerrada: state.isCajaCerrada, setCajaCerrada: state.setCajaCerrada, user: state.user, fechaOperativa: state.fechaOperativa, usuarios: state.usuarios, productos: state.productos, gastos: state.gastos, addGasto: state.addGasto, deleteGasto: state.deleteGasto })));
   const openByTable = useMemo(() => openOrdersByTable(ordenes), [ordenes]);
   const { toast } = useToast();
   const [isCorteOpen, setIsCorteOpen] = useState(false);
@@ -90,26 +87,18 @@ export default function DashboardPage() {
   const [selectedHour, setSelectedHour] = useState<string | null>(null);
   const [isHourDetailOpen, setIsHourDetailOpen] = useState(false);
   const [cierreStep, setCierreStep] = useState<number>(1);
-  const [cierreFecha, setCierreFecha] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [selectedWarningDate, setSelectedWarningDate] = useState<string>("");
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(30);
   const [dashboardPeriod, setDashboardPeriod] = useState<'DIA' | 'MES' | 'AÑO'>('DIA');
-  // Dashboard KPIs always represent the real calendar date in Colombia,
-  // independently of any historical operative date retained for cash closures.
-  const [dashboardToday, setDashboardToday] = useState(getBogotaDateString);
+  const dashboardToday = fechaOperativa || getBogotaDateString();
   useEffect(() => {
-    const syncCalendarDay = () => setDashboardToday(getBogotaDateString());
-    window.addEventListener('focus', syncCalendarDay);
-    document.addEventListener('visibilitychange', syncCalendarDay);
-    const interval = window.setInterval(syncCalendarDay, 60_000);
-    return () => {
-      window.removeEventListener('focus', syncCalendarDay);
-      document.removeEventListener('visibilitychange', syncCalendarDay);
-      window.clearInterval(interval);
-    };
-  }, []);
+    setIsCorteOpen(false);
+    setIsAdminDayOpen(false);
+    setRealEfectivo(null);
+    setNotas("");
+    setIncidencias(0);
+  }, [dashboardToday]);
 
   const lowStockProducts = useMemo(() => {
     if (!productos) return [];
@@ -132,16 +121,12 @@ export default function DashboardPage() {
       setNotas("");
       setIncidencias(0);
       
-      const activeDate = cierreFecha || dashboardToday;
+      const activeDate = dashboardToday;
       const isClosed = historialCierres.some(c => c.fecha === activeDate) || 
                        (typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${activeDate}`));
       setCierreStep(isClosed ? 3 : 1);
     }
-  }, [isCorteOpen, cierreFecha, dashboardToday, historialCierres]);
-
-  // Do not auto-migrate historical close dates or reset the selected operative
-  // day on mount: close dates and payment records are auditable business data.
-  // Date corrections must be explicit and reviewed separately.
+  }, [isCorteOpen, dashboardToday, historialCierres]);
 
   const getFechaAnterior = (dateStr: string) => {
     if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return "";
@@ -189,7 +174,7 @@ export default function DashboardPage() {
   const getCostoAsociado = (order: (typeof ordenes)[number]) => history.orderCosts.get(order) || 0;
   const closuresByDay = useMemo(() => new globalThis.Map(historialCierres.map(c => [c.fecha, c])), [historialCierres]);
 
-  const activeCloseDate = cierreFecha || dashboardToday;
+  const activeCloseDate = dashboardToday;
 
   const otrosCostos = useMemo(() => {
     return (gastos || [])
@@ -200,11 +185,6 @@ export default function DashboardPage() {
   const gastosHoy = useMemo(() => {
     return (gastos || []).filter(g => g.fecha === activeCloseDate);
   }, [gastos, activeCloseDate]);
-
-  const openCierreForDate = (dateStr: string) => {
-    setCierreFecha(dateStr);
-    setIsCorteOpen(true);
-  };
 
   // Cálculos de ventas
   const ventasCerradas = history.closed.get(activeCloseDate) ?? [];
@@ -258,12 +238,6 @@ export default function DashboardPage() {
     }
   }
 
-  // 1. Días sin cerrar
-  const unclosedDates = useMemo(() => Array.from(history.activity.keys())
-    .filter(date => date < fechaOperativa && !closuresByDay.has(date) &&
-      !(typeof window !== 'undefined' && localStorage.getItem(`cierre_${date}`)))
-    .sort((a, b) => b.localeCompare(a)), [history, fechaOperativa, closuresByDay, isCajaCerrada]);
-  const diasSinCerrar = unclosedDates.length;
   const ordersToday = history.activity.get(activeCloseDate) ?? [];
   const totalPedidosHoy = ordersToday.length;
   const pedidosCerradosHoy = ordersToday.filter(o => o.estado === 'CERRADA' || o.estado === 'ANULADA').length;
@@ -275,12 +249,6 @@ export default function DashboardPage() {
   });
   const totalMesasHoy = ordersMesasHoy.length;
   const totalParaLlevarHoy = ordersToday.length - totalMesasHoy;
-
-  useEffect(() => {
-    if (unclosedDates.length > 0 && !selectedWarningDate) {
-      setSelectedWarningDate(unclosedDates[0]);
-    }
-  }, [unclosedDates, selectedWarningDate]);
 
   // 2. Ventas por día (para promedio e históricos)
   const ventasPorDiaMap = history.sales;
@@ -366,11 +334,6 @@ export default function DashboardPage() {
       return `$${Math.round(val).toLocaleString('es-CO').replace(/,/g, '.')}`;
     };
 
-    let alertPart = "";
-    if (diasSinCerrar > 0) {
-      alertPart = `⚠️ ALERTA DE CONTROL:\n- Hay ${diasSinCerrar} días anteriores con actividad sin cerrar. Revisar y Cerrar.\n\n`;
-    }
-
     let tableRows = "";
     ventasCerradas.forEach(o => {
       const mesa = mesasById.get(o.mesaId);
@@ -390,7 +353,7 @@ export default function DashboardPage() {
 
     const cleanNotas = notasInputVal.trim() ? `\n\n📝 NOTAS ADICIONALES:\n- ${notasInputVal.trim()}` : "";
 
-    return `${alertPart}📊 INDICADORES GENERALES (KPIs Históricos/Acumulados del Restaurante):
+    return `📊 INDICADORES GENERALES (KPIs Históricos/Acumulados del Restaurante):
 - INGRESO PROMEDIO / DÍA: ${fmt(ingresoPromedio)}
 - MARGEN PROMEDIO: ${margenPromedioPct.toFixed(1)}%
 - TASA DE OCUPACIÓN / EFICIENCIA: ${eficienciaPct.toFixed(1)}%
@@ -687,13 +650,12 @@ ${tableRows}${cleanNotas}`;
       } catch (localError) {
         console.warn('Cierre confirmado en BD, pero sin copia local:', localError);
       }
-      setCajaCerrada(true);
+      if (fechaCierre === getBogotaDateString()) setCajaCerrada(true);
       try {
         await cargarHistorialCierres();
       } catch (historyError) {
         console.warn('Cierre guardado, pero no se pudo recargar el historial:', historyError);
       }
-      if (fechaCierre === dashboardToday) handleIniciarSiguienteDia(fechaCierre);
       window.dispatchEvent(new Event('daily-close-changed'));
       toast({
         title: 'Cierre de Caja Guardado',
@@ -711,41 +673,6 @@ ${tableRows}${cleanNotas}`;
     } finally {
       setIsSubmittingCierre(false);
     }
-  };
-
-  const handleIniciarSiguienteDia = (fechaCerrada?: string) => {
-    // Usar la fecha que se acaba de cerrar como base, no fechaOperativa
-    const baseFecha = fechaCerrada || activeCloseDate || fechaOperativa;
-    if (!baseFecha) return;
-    
-    // Parsear la fecha base de forma segura
-    let currentDate = new Date();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(baseFecha)) {
-      const parts = baseFecha.split('-');
-      const year = parseInt(parts[0], 10);
-      const month = parseInt(parts[1], 10) - 1;
-      const day = parseInt(parts[2], 10);
-      currentDate = new Date(year, month, day);
-    } else {
-      const localStr = getBogotaDateString();
-      const parts = localStr.split('-');
-      currentDate = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
-    }
-    
-    currentDate.setDate(currentDate.getDate() + 1);
-    
-    const yyyy = currentDate.getFullYear();
-    const mm = String(currentDate.getMonth() + 1).padStart(2, '0');
-    const dd = String(currentDate.getDate()).padStart(2, '0');
-    const nextDayStr = `${yyyy}-${mm}-${dd}`;
-    
-    setFechaOperativa(nextDayStr);
-    
-    toast({
-      title: "Siguiente Día Iniciado",
-      description: `Se ha iniciado la jornada para el día ${nextDayStr}. Las ventas ya están habilitadas.`,
-    });
-    setIsCorteOpen(false);
   };
 
   // Table state can remain stale after cancellation; count persisted open orders.
@@ -1152,16 +1079,6 @@ ${tableRows}${cleanNotas}`;
 
   return (
     <main className="p-8">
-      {/* The operative date is a cash-control setting, not today's KPI date. */}
-      {fechaOperativa && fechaOperativa !== dashboardToday && (
-        <div role="alert" className="mb-4 p-4 rounded-xl border border-amber-500/50 bg-amber-500/10 text-amber-200 flex items-start gap-3">
-          <AlertTriangle className="h-5 w-5 shrink-0 mt-0.5" />
-          <div className="text-sm">
-            <p className="font-bold">Fecha operativa desactualizada: {fechaOperativa}</p>
-            <p>Hoy en Colombia es {dashboardToday}. Las ventas y gráficas del Dashboard muestran la fecha real; el cierre de caja sigue asociado a la fecha operativa guardada. Revisa las órdenes abiertas antes de sincronizarla.</p>
-          </div>
-        </div>
-      )}
       {/* 1. CABECERA GENERAL DE OPERACIÓN */}
       <div className="bg-primary text-primary-foreground p-6 rounded-3xl mb-8 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 shadow-xl">
         <div>
@@ -1238,44 +1155,12 @@ ${tableRows}${cleanNotas}`;
           </div>
 
           <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-            {/* Sync Hoy Button */}
-            {!isCierreClosed && (
-              <Button
-                variant="outline"
-                onClick={() => {
-                  if (ordenes.some(o => o.estado === 'ABIERTA')) {
-                    toast({
-                      variant: 'destructive',
-                      title: 'Fecha no modificada',
-                      description: 'Hay órdenes abiertas. Ciérralas o anúlalas correctamente antes de cambiar el día operativo.',
-                    });
-                    return;
-                  }
-                  const today = getBogotaDateString();
-                  if (window.confirm(`¿Actualizar la fecha operativa de ${fechaOperativa} a ${today}? Esto no modificará ventas ni cierres anteriores.`)) {
-                    setFechaOperativa(today);
-                    setCierreFecha('');
-                    setDashboardToday(today);
-                    toast({
-                      title: 'Fecha operativa actualizada',
-                      description: `La nueva fecha operativa es ${today}.`,
-                    });
-                  }
-                }}
-                className="bg-primary/20 hover:bg-primary/30 text-primary border-primary/30 font-black px-4 py-2 h-9 rounded-xl text-xs flex items-center justify-center gap-2 transition-all flex-1 sm:flex-none whitespace-nowrap"
-              >
-                <RefreshCcw className="w-4 h-4 shrink-0" />
-                Sincronizar Hoy
-              </Button>
-            )}
-
             {!isCierreClosed && (
               <Dialog open={isAdminDayOpen} onOpenChange={setIsAdminDayOpen}>
                 <DialogTrigger asChild>
                   <Button
                     variant="outline"
                     disabled={ventasCerradas.length > 0 || pedidosAbiertosHoy > 0 || isSubmittingCierre}
-                    onClick={() => { setCierreFecha(''); setDashboardToday(getBogotaDateString()); }}
                     className="bg-transparent hover:bg-white/10 text-white border-white/20 font-black px-4 py-2 h-9 rounded-xl text-xs flex items-center justify-center gap-2 transition-all flex-1 sm:flex-none whitespace-nowrap"
                   >
                     <FolderClosed className="w-4 h-4 shrink-0" />
@@ -1399,7 +1284,6 @@ ${tableRows}${cleanNotas}`;
             <Dialog open={isCorteOpen} onOpenChange={setIsCorteOpen}>
               <DialogTrigger asChild>
                 <Button
-                  onClick={() => { setCierreFecha(''); setDashboardToday(getBogotaDateString()); }}
                   className="bg-white hover:bg-white/95 text-primary font-black px-5 py-2 h-9 rounded-xl text-xs flex items-center gap-2 shadow-md transition-all"
                 >
                   <Calculator className="w-4 h-4" />
@@ -1426,7 +1310,7 @@ ${tableRows}${cleanNotas}`;
                       </span>
                       {!isCierreClosed && typeof window !== 'undefined' && (
                         <span className="text-[12px] uppercase tracking-widest font-mono text-muted-foreground bg-accent/20 border border-border/50 px-3 py-1 rounded-full whitespace-nowrap">
-                          {format(getBogotaCurrentDate(), "dd MMM yyyy - hh:mm a", { locale: es })}
+                          {formatBogotaDateTime(new Date())}
                         </span>
                       )}
                     </DialogTitle>
@@ -1787,7 +1671,7 @@ ${tableRows}${cleanNotas}`;
                           {totalPedidosHoy === 0 ? (
                             <p><strong>Error:</strong> No se puede realizar el cierre porque no hay pedidos registrados para el día operativo en curso.</p>
                           ) : pedidosAbiertosHoy > 0 ? (
-                            <p><strong>Cierre pendiente:</strong> Hay órdenes abiertas. Factúralas o anúlalas antes de continuar.</p>
+                            <p><strong>Cierre bloqueado:</strong> Hay órdenes abiertas. Factúralas o anúlalas antes de continuar.</p>
                           ) : (
                             <p><strong>Excelente:</strong> Todos los pedidos del día se han cerrado con éxito. Listo para arqueo de caja.</p>
                           )}
@@ -1988,7 +1872,7 @@ ${tableRows}${cleanNotas}`;
 
 
                       <div className="pt-4 flex flex-col md:flex-row justify-center gap-2 border-t border-border/10 max-w-lg mx-auto">
-                        <p className="text-xs text-green-400 font-bold text-center w-full mb-2">✅ El siguiente día ya fue iniciado automáticamente.</p>
+                        <p className="text-xs text-green-400 font-bold text-center w-full mb-2">La caja volverá a abrirse al cambiar el día en Colombia.</p>
                         <Button variant="ghost" className="rounded-xl w-full md:w-auto" onClick={() => setIsCorteOpen(false)}>
                           Cerrar
                         </Button>
@@ -2117,48 +2001,6 @@ ${tableRows}${cleanNotas}`;
       ) : (
         // TAB: CIERRE / FINANCIERO VIEW
         <div className="space-y-8 animate-fadeIn">
-          {/* Unclosed Days Warning Banner */}
-          {diasSinCerrar > 0 && (
-            <div className="bg-amber-500/10 border border-amber-500/20 text-amber-800 dark:text-amber-300 p-4 rounded-3xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-sm">
-              <div className="flex items-center gap-3">
-                <AlertTriangle className="w-6 h-6 text-amber-500 shrink-0" />
-                <div>
-                  <h4 className="text-sm font-black uppercase tracking-tight">Hay {diasSinCerrar} días anteriores con actividad sin cerrar.</h4>
-                  <p className="text-xs opacity-90 font-medium">Seleccione los días pendientes para contabilizar sus datos históricos.</p>
-                </div>
-              </div>
-              
-              <div className="flex items-center gap-2 self-stretch sm:self-auto justify-end">
-                <div className="relative">
-                  <select
-                    value={selectedWarningDate}
-                    onChange={(e) => setSelectedWarningDate(e.target.value)}
-                    className="bg-white text-black font-bold text-xs py-2 pl-3 pr-8 rounded-xl focus:outline-none appearance-none cursor-pointer h-9 shadow-sm"
-                  >
-                    {unclosedDates.map((date) => (
-                      <option key={date} value={date}>
-                        {getShortDateLabel(date)}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown className="w-3 h-3 text-black absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                </div>
-                
-                <Button
-                  onClick={() => {
-                    const target = selectedWarningDate || unclosedDates[0];
-                    if (target) {
-                      openCierreForDate(target);
-                    }
-                  }}
-                  className="bg-amber-600 hover:bg-amber-700 text-white font-black text-xs px-4 h-9 rounded-xl shadow-md transition-all"
-                >
-                  Revisar y Cerrar
-                </Button>
-              </div>
-            </div>
-          )}
-
           {/* Historical Cierre KPI Cards Row */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <Card className="bg-card border-border paper-texture shadow-lg rounded-2xl">
@@ -2447,7 +2289,7 @@ ${tableRows}${cleanNotas}`;
                   const totalOrden = order.items.reduce((sum, item) => sum + (item.precioUnitario * item.cantidad), 0);
                   const mesaLabel = getOrderIdentifier({ mesaId: order.mesaId, consecutivo: order.consecutivo, id: order.id });
                   const orderDate = toBogotaDate(order.updatedAt || order.createdAt || new Date().toISOString());
-                  const formattedDate = format(orderDate, "dd MMM yyyy - hh:mm a", { locale: es });
+                  const formattedDate = formatBogotaDateTime(orderDate);
                   const badgeColor = 
                     order.metodoPago === 'TRANSFERENCIA' ? 'bg-purple-500/20 text-purple-400' :
                     order.metodoPago === 'TARJETA' ? 'bg-blue-500/20 text-blue-400' :

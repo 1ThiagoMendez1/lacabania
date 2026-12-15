@@ -107,3 +107,23 @@ test('POS initialization loads open orders and counters without requesting the a
   assert.equal(store.getState().ordenes[0].id, 'current');
   assert.deepEqual(calls, ['*, items:items_orden(*)', 'consecutivo', 'consecutivo']);
 });
+
+test('Bogotá midnight changes only the business day and register lock, even with an open order', () => {
+  let today = '2026-12-14';
+  const { usePOSStore: store } = load('store', {
+    zustand: { create }, './dateUtils': { getBogotaDateString: () => today }
+  });
+  const orders = [{ id: 'open', estado: 'ABIERTA', createdAt: '2026-12-14T20:00:00Z' }];
+  const dates = ['2026-12-14'];
+  store.setState({ isInitialized: true, fechaOperativa: '2026-11-10', ordenes: orders, cierresDiarios: dates });
+  store.getState().syncBusinessDay();
+  assert.equal(store.getState().fechaOperativa, today);
+  assert.equal(store.getState().isCajaCerrada, true);
+  today = '2026-12-15';
+  store.getState().syncBusinessDay();
+  assert.equal(store.getState().fechaOperativa, today);
+  assert.equal(store.getState().isCajaCerrada, false);
+  assert.equal(store.getState().ordenes, orders);
+  assert.equal(store.getState().cierresDiarios, dates);
+  assert.equal(dates.length, 1);
+});

@@ -65,7 +65,7 @@ interface POSState {
   closeOrden: (ordenId: string, mesaId: number, metodoPago: MetodoPago, propina?: number) => Promise<void>;
   togglePermiso: (rol: Rol, menuLabel: string) => Promise<void>;
   setCajaCerrada: (cerrada: boolean) => void;
-  setFechaOperativa: (fecha: string) => void;
+  syncBusinessDay: () => void;
   connectQz: () => Promise<void>;
   updatePrinterMapping: (stationId: string, printerName: string) => Promise<void>;
   updateIpServidorImpresion: (ip: string) => Promise<void>;
@@ -184,12 +184,11 @@ export const usePOSStore = create<POSState>((set, get) => ({
   ipServidorImpresion: 'localhost',
   gastos: [],
   setCajaCerrada: (cerrada) => set({ isCajaCerrada: cerrada }),
-  setFechaOperativa: (fecha) => {
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('fecha_operativa', fecha);
-    }
-    const isClosed = typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${fecha}`);
-    set({ fechaOperativa: fecha, isCajaCerrada: isClosed });
+  syncBusinessDay: () => {
+    const today = getBogotaDateString();
+    if (!get().isInitialized || today === get().fechaOperativa) return;
+    const localClose = typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${today}`);
+    set({ fechaOperativa: today, isCajaCerrada: get().cierresDiarios.includes(today) || localClose });
   },
 
   refreshCierresDiarios: async () => {
@@ -207,7 +206,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
       const today = getBogotaDateString();
       const previous = get().cierresDiarios;
       const unchanged = fechas.length === previous.length && fechas.every((day, i) => day === previous[i]);
-      set({ cierresDiarios: unchanged ? previous : fechas, cierresLoaded: true, cierresError: null,
+      set({ fechaOperativa: today, cierresDiarios: unchanged ? previous : fechas, cierresLoaded: true, cierresError: null,
         isCajaCerrada: fechas.includes(today) });
     } catch (error) {
       if (version !== sessionVersion) return;
@@ -343,23 +342,7 @@ export const usePOSStore = create<POSState>((set, get) => ({
         tiempoAbierta: m.tiempo_abierta || undefined,
       }));
 
-      const todayInBogota = getBogotaDateString();
-      let activeFecha = todayInBogota;
-      if (typeof window !== 'undefined') {
-        const savedFecha = localStorage.getItem('fecha_operativa');
-        // A stale date from localStorage must not pin today's sales to a past day.
-        // Never switch operational dates while an open order may depend on one.
-        // A future date may be intentional when a day was closed early.
-        const hasOpenOrders = ordenesMapped.some(o => o.estado === 'ABIERTA');
-        if (savedFecha && /^\d{4}-\d{2}-\d{2}$/.test(savedFecha)) {
-          activeFecha = savedFecha < todayInBogota && !hasOpenOrders
-            ? todayInBogota
-            : savedFecha;
-        }
-        if (activeFecha !== savedFecha) {
-          localStorage.setItem('fecha_operativa', activeFecha);
-        }
-      }
+      const activeFecha = getBogotaDateString();
       const isClosed = typeof window !== 'undefined' && !!localStorage.getItem(`cierre_${activeFecha}`);
 
       let savedMappings: Record<string, string> = {};
@@ -1069,7 +1052,6 @@ export const usePOSStore = create<POSState>((set, get) => ({
     if (error) console.error("Error al eliminar menu item de Supabase:", error);
   },
   closeOrden: async (ordenId, mesaId, metodoPago, propina) => {
-    const activeFecha = get().fechaOperativa;
     
     const operationalTimestamp = getBogotaISOString();
 
